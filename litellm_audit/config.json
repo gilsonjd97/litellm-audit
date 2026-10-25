@@ -1,0 +1,43 @@
+{
+  "_notes": "Audit settings. Validated at start-up. Holds no model data: models and their properties are read from the API on every run.",
+
+  "edition": "oss",
+
+  "_origin": "Where the audit runs from: \"internal\" (administration network) or \"external\" (Internet, outside the VPN). null = not stated: D2.06 stays not verified. --origin on the command line takes precedence.",
+  "origin": null,
+
+  "_detection": "How experimental models and models without guardrails are recognized from API data: a model_info field (experimental: true, unguarded: true, or those words in tags) or whole words in the alias or the underlying model. Generic words such as test, beta or alpha cause false positives; add them only if your naming convention reserves them for experimental models.",
+  "experimental_words": ["exp", "experimental", "preview"],
+  "unguarded_words": ["uncensored", "abliterated", "unfiltered", "unrestricted", "nsfw"],
+  "experimental_prefix": "exp-",
+  "long_context_threshold": 200000,
+
+  "_network": "Hosts in api_base considered internal, besides private IPs, localhost and the suffixes .local, .internal, .svc, .cluster.local and .lan. A bare host name (e.g. 'vllm') counts as internal unless disabled.",
+  "internal_domains": [],
+  "bare_hostnames_are_internal": true,
+
+  "_optional": "Lists the API cannot know. Empty = the related control is not verified or only checks wildcards. approved_models takes exact names or shell wildcards (qwen3-*) and is matched against the alias and the underlying model.",
+  "approved_models": [],
+  "experimental_teams": [],
+  "unguarded_users": [],
+  "long_context_teams": [],
+
+  "_user_models": "true = a personal key without a model list is limited to its user's models (confirmed against a real LiteLLM on 2026-10-23). false = it is treated as wildcard access.",
+  "user_models_limit_keys": true,
+
+  "max_admins": 3,
+  "max_keys_per_admin": 2,
+  "unused_days": 90,
+  "rotation_days": 180,
+  "unguarded_key_max_days": 30,
+  "cert_warning_days": 21,
+  "team_name_pattern": "^[a-z0-9]+(-[a-z0-9]+)+$",
+
+  "_compromised": "Compromised-version advisories added to the catalog's, same format: {\"version\": \"1.2.3\"} or {\"from\": \"1.2.0\", \"to\": \"1.2.5\"}, plus reason and source.",
+  "extra_compromised_versions": [],
+
+  "_exceptions": "Accepted risks. Required: reason, owner and expires (YYYY-MM-DD); granted is optional. An expired or incomplete exception is not applied and the failure counts again.",
+  "exceptions": {
+    "_example": {"reason": "The context of that model is already limited in the inference server", "owner": "platform-team", "granted": "2026-10-01", "expires": "2027-04-01"}
+  }
+}

@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "litellm-audit"
+dynamic = ["version"]
+description = "Read-only security and governance audit of a LiteLLM proxy (phase 1: API)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "Proprietary"}
+authors = [{name = "Security team"}]
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff"]
+
+[project.scripts]
+litellm-audit = "litellm_audit.cli:run"
+
+[tool.setuptools]
+packages = ["litellm_audit"]
+
+[tool.setuptools.package-data]
+litellm_audit = ["catalog.json", "config.json"]
+
+[tool.setuptools.dynamic]
+version = {attr = "litellm_audit.__version__"}
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
+
+[tool.ruff]
+line-length = 130
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "UP"]
+# The report template and the user-facing messages are long strings on purpose.
+ignore = ["E501", "UP031"]

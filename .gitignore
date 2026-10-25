@@ -1,0 +1,28 @@
+# Audit output: contains user e-mail addresses, key aliases and internal data
+audits/
+audits-*/
+report_*.html
+results_*.json
+evidence_*.json
+
+# Output of tools/verify_p7.py
+p7_*.json
+
+# Logs
+*.log
+
+# Secrets, in case one is ever saved next to the project
+.env
+*.key
+*.pem
+secrets*
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+.ruff_cache/

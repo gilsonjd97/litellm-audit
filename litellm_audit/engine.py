@@ -6,7 +6,7 @@ import json
 import re
 from collections import Counter
 
-from .controls import CONTROLS, Context, not_verified, version_tuple
+from .controls import CONTROLS, Context, list_age_days, not_verified, version_key
 from .text import plural
 
 STATES = ["fail", "pass", "accepted", "not_verified", "not_covered", "not_applicable", "out_of_scope"]
@@ -25,7 +25,7 @@ EXCEPTION_FIELDS = ("reason", "owner", "expires")
 LIST_SETTINGS = ("experimental_words", "unguarded_words", "approved_models", "experimental_teams", "unguarded_users",
                  "long_context_teams", "internal_domains")
 NUMBER_SETTINGS = ("max_admins", "max_keys_per_admin", "unused_days", "rotation_days", "unguarded_key_max_days",
-                   "cert_warning_days", "long_context_threshold")
+                   "cert_warning_days", "long_context_threshold", "compromised_list_max_age_days")
 
 
 class InvalidInput(ValueError):
@@ -64,19 +64,25 @@ def _number(v, low=None, high=None):
 
 
 def _check_advisories(advisories, where):
+    """An advisory decides whether a host is reported as compromised, so each one must say where it comes from."""
     if not isinstance(advisories, list):
         return ["%s must be a list" % where]
     problems = []
     for i, a in enumerate(advisories):
         if not isinstance(a, dict):
             problems.append("%s[%d] must be an object" % (where, i))
-        elif a.get("version") is not None:
-            if version_tuple(a["version"]) is None:
+            continue
+        if a.get("version") is not None:
+            if version_key(a["version"]) is None:
                 problems.append("%s[%d]: unrecognizable version «%s»" % (where, i, a["version"]))
         elif a.get("from") is None and a.get("to") is None:
             problems.append("%s[%d]: give a «version» or a «from»/«to» range" % (where, i))
-        elif any(a.get(k) is not None and version_tuple(a[k]) is None for k in ("from", "to")):
+        elif any(a.get(k) is not None and version_key(a[k]) is None for k in ("from", "to")):
             problems.append("%s[%d]: unrecognizable version range" % (where, i))
+        if not str(a.get("source") or "").startswith("https://"):
+            problems.append("%s[%d]: «source» must be the https:// link of the advisory that confirms it" % (where, i))
+        if not a.get("reason"):
+            problems.append("%s[%d]: missing «reason»" % (where, i))
     return problems
 
 
@@ -146,6 +152,8 @@ def validate_catalog(cat):
     if cv is not None:
         problems += _check_advisories(cv.get("advisories") if isinstance(cv, dict) else None,
                                       "compromised_versions.advisories")
+        if isinstance(cv, dict) and list_age_days(cv.get("updated"), dt.date.today()) is None:
+            problems.append("compromised_versions.updated must be the YYYY-MM-DD date the list was last reviewed")
     if problems:
         raise InvalidInput("The catalog", problems)
     return warnings
@@ -220,6 +228,11 @@ def exceptions(cfg, today):
 def config_notices(catalog, cfg, today, warn_days=30):
     ids = {c["id"] for c in catalog["controls"]}
     notices = []
+    updated = (catalog.get("compromised_versions") or {}).get("updated")
+    age, limit = list_age_days(updated, today), cfg.get("compromised_list_max_age_days", 30)
+    if age is not None and age > limit:
+        notices.append("The list of compromised LiteLLM versions was last reviewed on %s, %d days ago: check the LiteLLM "
+                       "security advisories and update compromised_versions in the catalog." % (updated, age))
     for cid, e in sorted(exceptions(cfg, today).items()):
         if cid not in ids:
             notices.append("Exception %s does not match any control in the catalog." % cid)
@@ -441,8 +454,8 @@ def compare(catalog, results, previous, meta=None):
         notices.append("The earlier audit is of another instance (%s); the comparison may not be meaningful."
                        % previous["url"])
     if origin_changed:
-        notices.append("The earlier audit ran from %s and this one from %s: controls that depend on the vantage point "
-                       "(%s) are listed under other changes, not as fixed or new." % (
+        notices.append("The earlier audit ran from %s and this one from %s: any change to a control that depends on "
+                       "the vantage point (%s) is listed under other changes, never as fixed or new." % (
                            previous.get("origin") or "an unstated origin", meta.get("origin") or "an unstated origin",
                            ", ".join(sorted(origin_dependent)) or "none"))
     run_before, run_now = previous.get("run") or {}, meta.get("run") or {}

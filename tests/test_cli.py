@@ -1,7 +1,7 @@
 """Command line: exit codes, output files, run metadata, comparison and input errors.
 
 The subprocess tests run `python -m litellm_audit` from the checkout, or the installed
-command when LITELLM_AUDIT_CMD points to it (CI uses this for the non-editable install).
+command when LITELLM_AUDIT_CMD points to it (to test a non-editable install).
 """
 
 import contextlib
@@ -101,15 +101,98 @@ class FullRun(WithOutput):
         self.assertIn(pseudonym("ana@example.com"), json.dumps(read_json(self.file("evidence"))))
         self.assertTrue(read_json(self.file("results"))["run"]["flags"]["pseudonymize"])
 
-    def test_existing_audit_is_not_overwritten(self):
+    def test_second_audit_in_the_same_second_is_kept(self):
+        # Two audits captured in the same second are both real: the second is written next to
+        # the first with a suffix, and the first is left byte for byte as it was.
         with Simulator() as sim, mock.patch.object(cli, "_stamp", return_value="20990101_000000Z"):
             self.assertEqual(self.audit(sim)[0], 0)
+            first = {p: self.file(p) for p in ("evidence", "results", "report")}
+            before = {}
+            for prefix, path in first.items():
+                with open(path, encoding="utf-8") as f:
+                    before[prefix] = f.read()
             code, out = self.audit(sim)
-        self.assertEqual(code, 2)
-        self.assertIn("already exists", out)
+        self.assertEqual(code, 0, out)
+        self.assertIn("already used the stamp 20990101_000000Z", out)
+        self.assertIn("suffix _2", out)
+        for prefix, path in first.items():
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), before[prefix], prefix)
+        names = sorted(os.listdir(self.output))
+        self.assertEqual(len(names), 6)
+        for prefix in ("evidence", "results", "report"):
+            self.assertEqual(sum(1 for n in names if n.startswith(prefix)), 2, prefix)
+        self.assertTrue(all("20990101_000000Z_2." in n for n in names if n.count("_2.")))
+        self.assertEqual(read_json(self.file("results"))["score"]["score"] is not None, True)
+
+    def test_a_third_audit_in_the_same_second_gets_the_next_suffix(self):
+        with Simulator() as sim, mock.patch.object(cli, "_stamp", return_value="20990101_000000Z"):
+            for _ in range(3):
+                self.assertEqual(self.audit(sim)[0], 0)
+        names = sorted(os.listdir(self.output))
+        self.assertEqual(len(names), 9)
+        reports = [n for n in names if n.startswith("report_")]
+        self.assertEqual(reports, ["report_20990101_000000Z.html", "report_20990101_000000Z_2.html",
+                                   "report_20990101_000000Z_3.html"])
+
+    def test_a_half_written_stamp_does_not_block_the_next_audit(self):
+        # An earlier run that died after its first file leaves one file, not a whole set.
+        os.makedirs(self.output, exist_ok=True)
+        leftover = os.path.join(self.output, "evidence_20990101_000000Z.json")
+        with open(leftover, "w", encoding="utf-8") as f:
+            f.write("{}")
+        with Simulator() as sim, mock.patch.object(cli, "_stamp", return_value="20990101_000000Z"):
+            code, out = self.audit(sim)
+        self.assertEqual(code, 0, out)
+        with open(leftover, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "{}")
+        names = sorted(os.listdir(self.output))
+        self.assertEqual(len(names), 4)
+        self.assertEqual(sum(1 for n in names if n.endswith("_2.json") or "_2." in n), 3)
 
     def test_stamp_is_the_capture_instant_in_utc(self):
         self.assertEqual(cli._stamp({"meta": {"date": "2026-10-23T12:37:25+02:00"}}), "20261023_103725Z")
+
+    def test_unwritable_output_is_an_input_error(self):
+        if os.geteuid() == 0:
+            self.skipTest("root ignores the permission bits")
+        os.makedirs(self.output, exist_ok=True)
+        os.chmod(self.output, 0o500)
+        self.addCleanup(os.chmod, self.output, 0o700)
+        with Simulator() as sim:
+            code, out = self.audit(sim)
+        self.assertEqual(code, 2, out)
+        self.assertIn("Cannot write to the output folder", out)
+        self.assertEqual(os.listdir(self.output), [])
+
+    def test_a_write_that_fails_leaves_no_partial_set(self):
+        # A full disk must not leave a truncated evidence file that looks like an audit.
+        real = os.fdopen
+        calls = []
+
+        def flaky(fd, *a, **k):
+            calls.append(fd)
+            if len(calls) == 2:
+                raise OSError(28, "No space left on device")
+            return real(fd, *a, **k)
+
+        with Simulator() as sim, mock.patch("os.fdopen", side_effect=flaky):
+            code, out = self.audit(sim)
+        self.assertEqual(code, 2, out)
+        self.assertIn("No space left on device", out)
+        self.assertEqual(os.listdir(self.output) if os.path.isdir(self.output) else [], [])
+
+    def test_claim_leaves_nothing_behind_when_a_name_is_taken(self):
+        os.makedirs(self.output, exist_ok=True)
+        taken = os.path.join(self.output, "results_x.json")
+        with open(taken, "w", encoding="utf-8") as f:
+            f.write("keep")
+        paths = {"evidence": os.path.join(self.output, "evidence_x.json"),
+                 "results": taken, "report": os.path.join(self.output, "report_x.html")}
+        self.assertIsNone(cli._claim(paths))
+        self.assertEqual(os.listdir(self.output), ["results_x.json"])
+        with open(taken, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "keep")
 
 
 class Logging(WithOutput):
@@ -140,7 +223,7 @@ class Logging(WithOutput):
         path = os.path.join(self.tmp, "audit.log")
         with Simulator() as sim:
             code, out = self.audit(sim, "--log", path)
-            self.assertEqual(self.audit(sim, "--log", path)[0], 2)  # same stamp is refused, but the log still appends
+            self.assertEqual(self.audit(sim, "--log", path)[0], 0)  # a second audit appends to the log
         self.assertEqual(code, 0)
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
         with open(path, encoding="utf-8") as f:

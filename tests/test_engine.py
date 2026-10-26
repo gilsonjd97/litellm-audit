@@ -61,8 +61,36 @@ class CatalogValidation(unittest.TestCase):
 
     def test_bad_compromised_version(self):
         cat = catalog()
-        cat["compromised_versions"]["advisories"].append({"version": "latest"})
+        cat["compromised_versions"]["advisories"].append({"version": "latest", "reason": "x", "source": "https://x"})
         self.assertInvalid(cat, "latest")
+
+    def test_every_advisory_needs_a_reason_and_an_https_source(self):
+        for advisory, problem in (({"version": "1.2.3", "reason": "x"}, "source"),
+                                  ({"version": "1.2.3", "reason": "x", "source": None}, "source"),
+                                  ({"version": "1.2.3", "reason": "x", "source": "http://example.com/a"}, "source"),
+                                  ({"version": "1.2.3", "source": "https://example.com/a"}, "reason")):
+            cat = catalog()
+            cat["compromised_versions"]["advisories"].append(advisory)
+            self.assertInvalid(cat, problem)
+        with self.assertRaises(engine.InvalidInput):
+            engine.validate_config(config(extra_compromised_versions=[{"version": "1.2.3", "reason": "x"}]))
+
+    def test_the_list_needs_its_review_date(self):
+        cat = catalog()
+        cat["compromised_versions"]["updated"] = None
+        self.assertInvalid(cat, "updated")
+
+    def test_shipped_advisories_are_all_sourced(self):
+        for a in CATALOG["compromised_versions"]["advisories"]:
+            self.assertTrue(a["source"].startswith("https://"), a)
+
+    def test_stale_list_notice(self):
+        cat = catalog()
+        cat["compromised_versions"]["updated"] = "2026-01-01"
+        notices = engine.config_notices(cat, config(), dt.date(2026, 10, 26))
+        self.assertTrue(any("last reviewed on 2026-01-01" in n for n in notices), notices)
+        fresh = engine.config_notices(CATALOG, config(), dt.date.fromisoformat(CATALOG["compromised_versions"]["updated"]))
+        self.assertFalse(any("last reviewed" in n for n in fresh))
 
     def test_check_missing_from_catalog_is_a_warning(self):
         cat = catalog()

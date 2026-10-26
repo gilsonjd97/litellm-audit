@@ -1,27 +1,25 @@
 """The audit only reads.
 
-Every request that the audit or the P7 diagnostic sends to the proxy must be a GET without a
+Every request that the audit sends to the proxy must be a GET without a
 body, to a read-only endpoint. /health is excluded on purpose: in LiteLLM it makes a real call
 to every configured model.
 """
 
 import contextlib
 import copy
-import importlib.util
 import io
 import os
 import tempfile
 import unittest
 from unittest import mock
 
-from fixtures import ROOT
 from simulator import ADMIN_KEY, METRICS, NORMAL, SWAGGER, UI_SHELL, Simulator
 from litellm_audit import cli
 from litellm_audit.collector import Client, collect
 
 READ_ONLY = {"/key/list", "/key/info", "/user/list", "/team/list", "/model/info", "/v2/model/info", "/v1/models",
              "/guardrails/list", "/get/config/callbacks", "/health/readiness", "/openapi.json", "/docs", "/redoc",
-             "/metrics", "/ui/", "/ui/login"}
+             "/metrics", "/ui/", "/ui/login", "/ui/login/"}
 ENV = {"LITELLM_ADMIN_KEY": ADMIN_KEY, "no_proxy": "*", "NO_PROXY": "*"}
 # Anonymous answers that open every branch of the probes.
 OPEN = {"/key/list": NORMAL["/key/list"], "/docs": SWAGGER, "/metrics": METRICS, "/ui/": UI_SHELL}
@@ -62,16 +60,6 @@ class ReadOnly(unittest.TestCase):
                        key_info={k["token"]: k for k in full}) as sim:
             ev = collect(Client(sim.url, ADMIN_KEY, timeout=5, retry_wait=0, pause=0))
         self.assertEqual(len(ev["keys"]), 2)
-        self.assertOnlyReads(sim)
-
-    def test_p7_diagnostic(self):
-        spec = importlib.util.spec_from_file_location("verify_p7", os.path.join(ROOT, "tools", "verify_p7.py"))
-        verify_p7 = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(verify_p7)
-        with Simulator(anonymous=OPEN) as sim:
-            code = quietly(verify_p7.main, ["--url", sim.url, "--origin", "external",
-                                            "--output", os.path.join(self.tmp, "p7.json")])
-        self.assertEqual(code, 0)
         self.assertOnlyReads(sim)
 
 

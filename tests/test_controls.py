@@ -223,6 +223,16 @@ class AdminUI(unittest.TestCase):
         ev["ui"]["bytes"] = 203
         self.assertIn("203 bytes", check("D2.06", ev)["detail"])
 
+    def test_unanswered_management_api_is_not_reported_as_closed(self):
+        ev = evidence()
+        for route in ("/key/list", "/user/list", "/team/list"):
+            ev["anonymous"][route] = probe(500)
+        r = check("D2.06", ev)
+        self.assertEqual(r["state"], "pass")
+        self.assertNotIn("requires credentials, so", r["detail"])
+        self.assertIn("could not be checked", r["detail"])
+        self.assertIn("/key/list (HTTP 500)", r["detail"])
+
 
 class TLS(unittest.TestCase):
     def test_http_downgrade_fails_even_with_insecure_or_proxy(self):
@@ -236,6 +246,67 @@ class TLS(unittest.TestCase):
                 r = check("D2.07", ev)
                 self.assertEqual(r["state"], "fail")
                 self.assertIn("X-Forwarded-Proto", r["detail"])
+
+    def test_a_plain_address_that_serves_a_page_is_the_serious_case(self):
+        ev = evidence()
+        ev["ui"]["http_downgrade"] = "http://litellm.example.com/ui/login/"
+        ev["ui"]["plain"] = {"url": "http://litellm.example.com/ui/login/", "checked": True, "status": 200,
+                             "location": None, "bytes": 21407, "title": "LiteLLM Dashboard",
+                             "serves_content": True}
+        r = check("D2.07", ev)
+        self.assertEqual((r["state"], r["severity"]), ("fail", None))  # catalog severity (high)
+        self.assertIn("answers over plain HTTP", r["detail"])
+        self.assertIn("«LiteLLM Dashboard»", r["detail"])
+
+    def test_a_plain_address_that_only_bounces_back_is_medium_and_says_so(self):
+        # The operator's case: every UI page answers over https; only the 307 from /ui/login
+        # (no slash) is written as an absolute http:// Location, and port 80 answers 301 -> https.
+        ev = evidence()
+        ev["ui"]["http_downgrade"] = "http://litellm.example.com/ui/login/"
+        ev["ui"]["http_downgrade_trailing"] = True
+        ev["ui"]["plain"] = {"url": "http://litellm.example.com/ui/login/", "checked": True, "status": 301,
+                             "location": "https://litellm.example.com/ui/login/", "bytes": 0, "title": None,
+                             "serves_content": False}
+        r = check("D2.07", ev)
+        self.assertEqual((r["state"], r["severity"]), ("fail", "medium"))
+        self.assertEqual(r["title"], "The UI writes http:// redirects")
+        self.assertIn("it writes http://litellm.example.com/ui/login/ for GET /ui/login without the trailing slash",
+                      r["detail"])
+        self.assertIn("a browser that asks for that address follows the hop in clear", r["detail"])
+        self.assertIn("no page is served in clear", r["detail"])
+        self.assertIn("no form post or asset goes in clear", r["detail"])
+        self.assertIn("nothing upgrades that hop", r["detail"])
+
+    def test_a_login_page_that_asks_for_http_is_the_serious_case(self):
+        # The only case in which credentials really travel in clear: the page itself points at http://.
+        ev = evidence()
+        ev["ui"]["http_downgrade"] = "http://litellm.example.com/ui/login/"
+        ev["ui"]["http_downgrade_trailing"] = True
+        ev["ui"]["login_plain_refs"] = ["http://litellm.example.com/api/login",
+                                        "http://cdn.example.net/app.js"]
+        r = check("D2.07", ev)
+        self.assertEqual((r["state"], r["severity"]), ("fail", None))  # catalog severity (high)
+        self.assertEqual(r["title"], "The login page loads content over plain HTTP")
+        self.assertIn("http://cdn.example.net/app.js", r["detail"])
+        self.assertEqual(r["evidence"], ["http://litellm.example.com/api/login", "http://cdn.example.net/app.js"])
+
+    def test_hsts_makes_the_hop_harmless_but_still_a_defect(self):
+        ev = evidence()
+        ev["ui"]["http_downgrade"] = "http://litellm.example.com/ui/login/"
+        ev["ui"]["http_downgrade_trailing"] = True
+        ev["ui"]["plain"] = {"url": "http://litellm.example.com/ui/login/", "checked": True, "status": 301,
+                             "location": "https://litellm.example.com/ui/login/", "bytes": 0, "title": None,
+                             "serves_content": False}
+        ev["ui"]["hsts"] = "max-age=31536000; includeSubDomains"
+        r = check("D2.07", ev)
+        self.assertEqual((r["state"], r["severity"]), ("fail", "medium"))
+        self.assertIn("a browser that has seen it upgrades that hop", r["detail"])
+
+    def test_no_page_downgrade_is_not_a_downgrade(self):
+        ev = evidence()
+        ev["ui"]["slash_location"] = "http://litellm.example.com/ui/login/"
+        ev["ui"]["http_downgrade"], ev["ui"]["http_downgrade_trailing"] = None, False
+        self.assertEqual(check("D2.07", ev)["state"], "pass")
 
     def test_insecure_without_downgrade_leaves_the_certificate_unchecked(self):
         ev = evidence()
@@ -254,6 +325,58 @@ class TLS(unittest.TestCase):
         ev["tls"]["days_to_expiry"] = 5
         r = check("D2.07", ev)
         self.assertEqual((r["state"], r["severity"]), ("fail", "medium"))
+
+
+class TLSCombined(unittest.TestCase):
+    """A downgrade and a certificate problem are both reported; the more severe one sets the severity."""
+
+    def _bounce(self):
+        ev = evidence()
+        ev["ui"]["http_downgrade"] = "http://litellm.example.com/ui/login/"
+        ev["ui"]["http_downgrade_trailing"] = True
+        ev["ui"]["plain"] = {"url": "http://litellm.example.com/ui/login/", "checked": True, "status": 301,
+                             "location": "https://litellm.example.com/ui/login/", "bytes": 0, "title": None,
+                             "serves_content": False}
+        return ev
+
+    def test_invalid_certificate_is_not_hidden_by_a_medium_downgrade(self):
+        ev = self._bounce()
+        ev["tls"].update(valid=False, error="self-signed certificate")
+        r = check("D2.07", ev)
+        self.assertEqual((r["state"], r["severity"]), ("fail", None))  # catalog severity (high)
+        self.assertTrue(r["title"].startswith("Invalid TLS certificate"))
+        self.assertIn("self-signed certificate", r["detail"])
+        self.assertIn("http://litellm.example.com/ui/login/", r["detail"])
+
+    def test_expiring_certificate_is_kept_next_to_the_downgrade(self):
+        ev = self._bounce()
+        ev["tls"]["days_to_expiry"] = 3
+        r = check("D2.07", ev)
+        self.assertEqual((r["state"], r["severity"]), ("fail", "medium"))
+        self.assertIn("expires in 3 days", r["detail"])
+        self.assertIn("X-Forwarded-Proto", r["detail"])
+
+    def test_a_valid_certificate_is_mentioned_but_does_not_change_the_finding(self):
+        r = check("D2.07", self._bounce())
+        self.assertEqual((r["state"], r["severity"], r["title"]), ("fail", "medium", "The UI writes http:// redirects"))
+        self.assertIn("Certificate: HTTPS with a valid certificate", r["detail"])
+
+    def test_through_the_engine_the_combined_finding_is_high(self):
+        ev = self._bounce()
+        ev["tls"].update(valid=False, error="self-signed certificate")
+        r = next(x for x in evaluate(ev)[0] if x["id"] == "D2.07")
+        self.assertEqual((r["state"], r["severity"]), ("fail", "high"))
+
+
+class Guardrails(unittest.TestCase):
+    def test_no_guardrails_is_counted_once_per_missing_capability(self):
+        ev = evidence()
+        ev["guardrails"] = []
+        self.assertEqual(check("D6.01", ev)["state"], "fail")
+        self.assertEqual(check("D6.02", ev)["state"], "fail")
+        r = check("D6.03", ev)
+        self.assertEqual(r["state"], "not_applicable")
+        self.assertIn("D6.01 and D6.02", r["detail"])
 
 
 class Keys(unittest.TestCase):
@@ -328,10 +451,52 @@ class Versions(unittest.TestCase):
     def test_exact_and_range_advisories(self):
         advisories = [{"version": "1.82.7"}, {"from": "1.90.0", "to": "1.90.4"}]
         self.assertTrue(controls.affected_by("1.82.7", advisories))
-        self.assertTrue(controls.affected_by("1.82.7.post1", advisories))
+        self.assertTrue(controls.affected_by("v1.82.7", advisories))
+        self.assertTrue(controls.affected_by("1.82.7+build.5", advisories))  # local part ignored
         self.assertTrue(controls.affected_by("1.90.2", advisories))
+        self.assertTrue(controls.affected_by("1.90.2rc1", advisories))  # inside the range
         self.assertFalse(controls.affected_by("1.90.5", advisories))
         self.assertFalse(controls.affected_by("1.82.70", advisories))
+
+    def test_pre_dev_and_post_releases_are_other_releases(self):
+        # 1.107.0rc1 and rc2 were clean; flagging them would declare a healthy host compromised.
+        advisories = [{"version": "1.107.0"}, {"from": "1.90.0", "to": "1.90.4"}]
+        for clean in ("1.107.0rc1", "1.107.0rc2", "1.107.0.dev3", "1.107.0a1", "1.107.0.post1", "1.106.4",
+                      "1.90.0rc1", "1.90.4.post1"):
+            self.assertIsNone(controls.affected_by(clean, advisories), clean)
+        self.assertTrue(controls.affected_by("1.107", advisories))  # 1.107 == 1.107.0
+        self.assertTrue(controls.affected_by("1.90.4", advisories))  # range bounds are included
+
+    def test_pep440_order(self):
+        order = ["1.0.dev1", "1.0a1", "1.0b2", "1.0rc1", "1.0", "1.0.post1", "1.0.1"]
+        keys = [controls.version_key(v) for v in order]
+        for a, b in zip(keys, keys[1:], strict=False):
+            self.assertLess(controls._cmp(a, b), 0)
+        self.assertIsNone(controls.version_key("latest"))
+        self.assertIsNone(controls.version_key("main-stable"))
+
+    def test_unreadable_version_string_is_not_verified_not_clean(self):
+        ev = evidence()
+        ev["version"] = {"value": "main-stable", "source": "x-litellm-version header"}
+        r = check("D1.01", ev)
+        self.assertEqual(r["state"], "not_verified")
+        self.assertIn("cannot be compared", r["detail"])
+
+    def test_shipped_advisories(self):
+        for version, compromised in (("1.82.7", True), ("1.82.8", True), ("1.107.0", True), ("1.107.0rc1", False),
+                                     ("1.106.2", False), ("1.106.4", False), ("1.82.6", False)):
+            ev = evidence()
+            ev["version"] = {"value": version, "source": "/health/readiness"}
+            self.assertEqual(check("D1.01", ev)["state"], "fail" if compromised else "pass", version)
+
+    def test_a_stale_list_is_said_in_the_result(self):
+        ev = evidence()
+        cat = dict(CATALOG, compromised_versions=dict(CATALOG["compromised_versions"], updated="2026-01-01"))
+        r = CONTROLS["D1.01"](Context(ev, config(), cat, NOW))
+        self.assertEqual(r["state"], "pass")
+        self.assertIn("days old", r["detail"])
+        r = CONTROLS["D1.01"](Context(ev, config(compromised_list_max_age_days=400), cat, NOW))
+        self.assertNotIn("days old", r["detail"])
 
     def test_extra_advisories_from_the_configuration(self):
         cfg = config(extra_compromised_versions=[{"version": "1.80.0", "reason": "internal advisory"}])

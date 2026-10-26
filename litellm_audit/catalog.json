@@ -1,5 +1,5 @@
 {
-  "version": "2.0",
+  "version": "2.1",
   "notes": "Control catalog. Editable without touching code: severities, thresholds, texts, weights, scoring and compromised versions. 'severity' is a string or an object with both 'local' and 'external'. 'source' says where the evidence comes from; this phase only runs the 'api' source. 'global_cap' caps the total score when that control fails; 'depends_on_origin' marks controls whose result depends on where the audit runs. The catalog is validated at start-up: if something cannot be scored, the audit does not run.",
   "scoring": {
     "points": {"critical": 40, "high": 20, "medium": 10, "low": 4, "info": 0},
@@ -11,11 +11,14 @@
     "min_domain_coverage": 50
   },
   "compromised_versions": {
-    "updated": "2026-10-22",
+    "updated": "2026-10-26",
     "advisories": [
-      {"version": "1.82.7", "reason": "PyPI compromise of March 2026", "source": null},
-      {"version": "1.82.8", "reason": "PyPI compromise of March 2026", "source": null},
-      {"version": "1.107.0", "reason": "PyPI and Docker compromise of October 2026", "source": null}
+      {"version": "1.82.7", "reason": "Malicious PyPI release (March 24, 2026), published with credentials stolen through a compromised Trivy dependency in CI; harvests credentials when litellm.proxy is imported",
+       "source": "https://github.com/advisories/GHSA-5mg7-485q-xm76"},
+      {"version": "1.82.8", "reason": "Malicious PyPI release (March 24, 2026), same incident as 1.82.7; adds litellm_init.pth, which runs the credential stealer on every Python start-up",
+       "source": "https://github.com/advisories/GHSA-5mg7-485q-xm76"},
+      {"version": "1.107.0", "reason": "Malicious release from a compromised release pipeline (October 21, 2026): all PyPI wheels, and the Docker Hub and GHCR tags v1.107.0, latest, main-latest and main-stable; credential stealer and remote code loader",
+       "source": "https://docs.litellm.ai/blog/security-incident-oct-21-2026"}
     ]
   },
   "domains": [
@@ -59,7 +62,7 @@
     {"id": "D2.06", "domain": "D2", "title": "The admin UI is not exposed beyond need", "source": "api", "severity": "medium", "depends_on_origin": true,
      "why": "It is the entry point for stealing an administrator account.", "recommendation": "Restrict it to the internal network or VPN at the reverse proxy; disable it if unused (DISABLE_ADMIN_UI=True). It is evaluated according to where the audit runs (--origin internal|external)."},
     {"id": "D2.07", "domain": "D2", "title": "Correct TLS for proxy access", "source": "api", "severity": "high",
-     "why": "Without encryption or with an invalid certificate, keys can be intercepted.", "recommendation": "Serve the proxy over HTTPS only, with a valid certificate and automatic renewal."},
+     "why": "Without encryption or with an invalid certificate, keys can be intercepted.", "recommendation": "Serve the proxy over HTTPS only, with a valid certificate and automatic renewal; send X-Forwarded-Proto: https from the reverse proxy so the UI builds https:// links, and enable HSTS."},
     {"id": "D2.08", "domain": "D2", "title": "No unnecessary exposure to the Internet", "source": "scanner", "severity": "high",
      "why": "From inside the network everything looks reachable; what an outside attacker sees is what matters.", "recommendation": "Scan from outside the corporate network."},
     {"id": "D2.09", "domain": "D2", "title": "Strong master key kept out of the configuration file", "source": "config", "severity": "high",

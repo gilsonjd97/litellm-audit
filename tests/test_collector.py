@@ -302,6 +302,47 @@ class HTTPS(unittest.TestCase):
             self.assertEqual(cli.get("/key/list").status, 200)
             self.assertEqual(cli.get("/user/list").status, 200)
 
+    def test_a_trailing_slash_redirect_is_followed_to_the_plain_address(self):
+        # The operator's deployment: both UI pages answer over https, but the app writes the 307
+        # from /ui/login as an absolute http:// URL (no X-Forwarded-Proto), and port 80 only
+        # redirects back to https. The probe must see exactly that and call it the lesser case.
+        plain_back = Raw(301, "", "text/html", {"Location": "https://localhost/ui/login/"})
+        with Simulator(anonymous={"/ui/login/": plain_back}) as plain:
+            down = "http://localhost:%d/ui/login/" % plain.port
+            ui = {"/ui/": UI_SHELL, "/ui/login/": LOGIN_PAGE,
+                  "/ui/login": Raw(307, "", "text/html", {"Location": down})}
+            with Simulator(tls=(self.cert, self.key), anonymous=ui) as sim:
+                cli = self.trusting(sim)
+                rows = []
+                cli.trace = lambda *row: rows.append(row)
+                ev = collect(cli, anonymous_probes=True)
+        self.assertEqual(ev["ui"]["status"], 200)
+        self.assertEqual(ev["ui"]["login_status"], 200)
+        self.assertEqual(ev["ui"]["login_plain_refs"], [])
+        self.assertIsNone(ev["ui"]["hsts"])
+        self.assertEqual((ev["ui"]["http_downgrade"], ev["ui"]["http_downgrade_trailing"]), (down, True))
+        self.assertEqual(ev["ui"]["plain"]["status"], 301)
+        self.assertEqual(ev["ui"]["plain"]["location"], "https://localhost/ui/login/")
+        self.assertIs(ev["ui"]["plain"]["serves_content"], False)
+        # The plain end was asked once, without credentials.
+        self.assertEqual([r[:2] for r in plain.requests if r[0] == "/ui/login/"],
+                         [("/ui/login/", {})])
+        self.assertEqual([r[2] for r in plain.requests if r[0] == "/ui/login/"], [None])
+        # The one request that is not https is logged with its full URL, so the log never
+        # shows a bare path that looks like the https request of the same page.
+        logged = [(row[0], row[2]) for row in rows if row[0].startswith("http://")]
+        self.assertEqual(logged, [(down, "no credentials")])
+
+    def test_a_plain_address_that_serves_the_page_is_visible_as_such(self):
+        with Simulator(anonymous={"/ui/login/": LOGIN_PAGE}) as plain:
+            down = "http://localhost:%d/ui/login/" % plain.port
+            ui = {"/ui/": UI_SHELL, "/ui/login/": LOGIN_PAGE,
+                  "/ui/login": Raw(307, "", "text/html", {"Location": down})}
+            with Simulator(tls=(self.cert, self.key), anonymous=ui) as sim:
+                ev = collect(self.trusting(sim), anonymous_probes=True)
+        self.assertIs(ev["ui"]["plain"]["serves_content"], True)
+        self.assertEqual(ev["ui"]["plain"]["title"], "Sign in")
+
 
 class Retries(unittest.TestCase):
     def test_retries_after_429(self):
@@ -366,9 +407,56 @@ class AnonymousProbes(unittest.TestCase):
         self.assertEqual((ev["ui"]["status"], ev["ui"]["title"]), (200, "LiteLLM Dashboard"))
 
     def test_http_downgrade(self):
-        ui = {"login_status": 307, "login_location": "http://litellm.example.com/ui/login/"}
-        self.assertEqual(collector.http_downgrade("https://litellm.example.com", ui), "http://litellm.example.com/ui/login/")
-        self.assertIsNone(collector.http_downgrade("http://litellm.example.com", ui))
+        page = {"login_location": "http://litellm.example.com/ui/login/"}
+        self.assertEqual(collector.http_downgrade("https://litellm.example.com", page),
+                         ("http://litellm.example.com/ui/login/", False))
+        self.assertEqual(collector.http_downgrade("http://litellm.example.com", page), (None, False))
+        # LiteLLM answers /ui/login with a 307 to /ui/login/: the same bad Location, but no page does it.
+        slash = {"slash_location": "http://litellm.example.com/ui/login/"}
+        self.assertEqual(collector.http_downgrade("https://litellm.example.com", slash),
+                         ("http://litellm.example.com/ui/login/", True))
+        self.assertEqual(collector.http_downgrade("https://litellm.example.com", {"slash_location": None}),
+                         (None, False))
+
+    def test_plain_end_is_not_requested_on_another_host(self):
+        client = Client("https://litellm.example.com", key=None)
+        self.assertEqual(collector.plain_end(client, "http://elsewhere.example.org/ui/login/"),
+                         {"url": "http://elsewhere.example.org/ui/login/", "checked": False,
+                          "why": "another host (elsewhere.example.org) is not contacted"})
+
+    def test_only_attribute_values_are_plain_references(self):
+        html = ('<link href="/a.css"><script src="http://cdn.example.net/x.js"></script>'
+                '<form action="http://litellm.example.com/ui/login">'
+                '<a href="https://docs.example.com/help">docs</a>'
+                '<a href=http://unquoted.example.com/x>u</a>'
+                '<p>The prose may say http://example.com/foo without loading it.</p>')
+        self.assertEqual(collector._plain_refs(html),
+                         ["http://cdn.example.net/x.js", "http://litellm.example.com/ui/login",
+                          "http://unquoted.example.com/x"])
+        self.assertEqual(collector._plain_refs(None), [])
+
+    def test_plain_references_are_deduplicated_and_capped(self):
+        html = "".join('<img src="http://h/%d.png"><img src="http://h/%d.png">' % (i, i) for i in range(9))
+        refs = collector._plain_refs(html)
+        self.assertEqual(len(refs), 5)
+        self.assertEqual(refs[0], "http://h/0.png")
+
+
+class Hsts(HTTPS):
+    def test_a_policy_sent_over_tls_is_recorded(self):
+        with Simulator(tls=(self.cert, self.key),
+                       headers={"Strict-Transport-Security": "max-age=31536000; includeSubDomains"}) as sim:
+            c = self.trusting(sim)
+            self.assertEqual(c.get("/key/list").status, 200)
+            self.assertEqual(c.hsts, "max-age=31536000; includeSubDomains")
+
+    def test_a_policy_sent_in_clear_is_ignored(self):
+        # A header on the plain address proves nothing: only the TLS answer can bind the browser.
+        with Simulator(headers={"Strict-Transport-Security": "max-age=31536000"}) as sim:
+            c = Client(sim.url, key=ADMIN_KEY)
+            self.assertFalse(sim.url.startswith("https://"))
+            self.assertEqual(c.get("/key/list").status, 200)
+            self.assertIsNone(c.hsts)
 
 
 class Sanitizing(unittest.TestCase):
@@ -484,6 +572,21 @@ class Sanitizing(unittest.TestCase):
         self.assertEqual(collector.tls_info("https://litellm.test", 1, verify=False)["skipped"], "run with --insecure")
         with mock.patch.dict(os.environ, {"https_proxy": "http://egress:3128", "no_proxy": ""}):
             self.assertEqual(collector.tls_info("https://litellm.test", 1)["via_proxy"], "http://egress:3128")
+
+
+
+class VersionReading(unittest.TestCase):
+    def test_pre_releases_and_v_prefix_are_read_and_tags_are_not(self):
+        class Fake:
+            version_header = None
+
+            def get(self, path):
+                return collector.Response(404, None, "", False, None, None)
+
+        for value, expected in (("1.107.0rc1", "1.107.0rc1"), ("v1.106.2", "v1.106.2"), ("1.106.4", "1.106.4"),
+                                ("latest", None), ("main-stable", None), ("7", None)):
+            got = collector._detect_version(Fake(), {"litellm_version": value})
+            self.assertEqual(got["value"], expected, value)
 
 
 if __name__ == "__main__":

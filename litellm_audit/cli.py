@@ -95,11 +95,59 @@ def catalog_summary(catalog):
     return "\n".join(lines)
 
 
-def _write(path, text):
-    """Create the file with mode 0600; fail instead of overwriting an existing one."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
+AUDIT_FILES = (("evidence", "json"), ("results", "json"), ("report", "html"))
+
+
+def _claim(paths):
+    """Create every path exclusively; None if one is taken, leaving nothing behind."""
+    handles = {}
+    try:
+        for name, path in paths.items():
+            handles[name] = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError as e:
+        for name, fd in handles.items():
+            os.close(fd)
+            os.unlink(paths[name])  # empty, and created by this attempt
+        if isinstance(e, FileExistsError):
+            return None
+        raise
+    return handles
+
+
+def _write_audit(output, stamp, texts):
+    """Write the three files of a run; a stamp already used here gets _2, _3… .
+
+    Two audits can be captured in the same second (a script walking several proxies into one
+    folder, a CI matrix). Both are real, so the second is written next to the first with a
+    suffix instead of failing or waiting; nothing is ever overwritten. The three names are
+    claimed before anything is written, so a run never leaves a mixed set and a concurrent run
+    cannot take a name this one already holds. Returns (paths, suffix) or (None, None).
+    """
+    for suffix in [""] + ["_%d" % n for n in range(2, 100)]:
+        paths = {k: os.path.join(output, "%s_%s%s.%s" % (k, stamp, suffix, ext)) for k, ext in AUDIT_FILES}
+        handles = _claim(paths)
+        if handles is None:
+            continue
+        opened = []
+        try:
+            for name, fd in handles.items():
+                f = os.fdopen(fd, "w", encoding="utf-8")
+                opened.append(f)
+                f.write(texts[name])
+                f.close()
+        except OSError:
+            # A half-written set is not an audit: remove it rather than leave it to look like one.
+            for f in opened:
+                if not f.closed:
+                    f.close()
+            for path in paths.values():
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            raise
+        return paths, suffix
+    return None, None
 
 
 def _stamp(ev):
@@ -163,6 +211,17 @@ def _print_summary(catalog, sc, ev, comparison, notices, paths, origin, pseudony
         "" if pseudonymized else " (contains user e-mail addresses; handle as internal)"))
 
 
+def _check_output(ap, path):
+    """Refuse an output folder that cannot be written before anything is read from the proxy.
+
+    The folder itself is not created here: a run that fails must leave nothing behind, which the
+    tests hold. Only a folder that already exists is checked, and a folder created with the wrong
+    owner is the case this catches, early and with a message instead of a traceback at the end.
+    """
+    if os.path.isdir(path) and not os.access(path, os.W_OK | os.X_OK):
+        ap.error("Cannot write to the output folder %s." % path)
+
+
 def main(argv=None):
     ap = _parser()
     a = ap.parse_args(argv)
@@ -196,6 +255,7 @@ def main(argv=None):
     if target.scheme == "http" and not internal_host(target.hostname, cfg) and not a.allow_http:
         ap.error("Refusing to send the administrator key over plain HTTP to %s, which is not an internal host. Use "
                  "HTTPS, or --allow-http if you accept the risk." % target.hostname)
+    _check_output(ap, a.output)
     previous = _previous(ap, a.compare) if a.compare else None
     origin = a.origin or cfg.get("origin")
     key = os.environ.get("LITELLM_ADMIN_KEY")
@@ -261,19 +321,27 @@ def _audit(a, catalog, cfg, warnings, previous, origin, key, run_info, log):
     finally:
         os.umask(previous_umask)
     stamp = _stamp(ev)
-    paths = {k: os.path.join(a.output, "%s_%s.%s" % (k, stamp, ext))
-             for k, ext in (("report", "html"), ("results", "json"), ("evidence", "json"))}
-    if any(os.path.exists(p) for p in paths.values()):
-        print("An audit stamped %s already exists in %s; it is not overwritten." % (stamp, a.output), file=sys.stderr)
+    texts = {
+        "evidence": json.dumps(ev, ensure_ascii=False, indent=2, default=str),
+        "results": json.dumps(
+            {"schema": SCHEMA, "tool_version": __version__, "date": ev["meta"]["date"], "url": meta["url"],
+             "origin": origin, "litellm_version": litellm_version(ev)[0], "run": run_info, "score": sc,
+             "controls": results, "collection_errors": ev["errors"], "notices": notices},
+            ensure_ascii=False, indent=2),
+        "report": report.render(catalog, results, sc, ctx, cfg, ev, comparison, notices),
+    }
+    try:
+        paths, suffix = _write_audit(a.output, stamp, texts)
+    except OSError as e:
+        print("Cannot write to %s: %s" % (a.output, e.strerror or e), file=sys.stderr)
         return 2
+    if paths is None:
+        print("No free file name for the stamp %s in %s; nothing was written." % (stamp, a.output), file=sys.stderr)
+        return 2
+    if suffix:
+        print("Another audit already used the stamp %s in %s: this one is written with the suffix %s."
+              % (stamp, a.output, suffix))
     log.step("Writing the report, results and evidence to %s" % a.output)
-    _write(paths["evidence"], json.dumps(ev, ensure_ascii=False, indent=2, default=str))
-    _write(paths["results"], json.dumps(
-        {"schema": SCHEMA, "tool_version": __version__, "date": ev["meta"]["date"], "url": meta["url"],
-         "origin": origin, "litellm_version": litellm_version(ev)[0], "run": run_info, "score": sc,
-         "controls": results, "collection_errors": ev["errors"], "notices": notices},
-        ensure_ascii=False, indent=2))
-    _write(paths["report"], report.render(catalog, results, sc, ctx, cfg, ev, comparison, notices))
 
     _print_summary(catalog, sc, ev, comparison, notices, paths, origin, a.pseudonymize)
     # Without a grade nothing can be claimed about the instance: exit 1. Exit 2 is kept for

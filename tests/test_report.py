@@ -167,5 +167,59 @@ class Contrast(unittest.TestCase):
                 self.assertGreater(abs(_luminance(colors["b2"]) - _luminance(colors["b3"])), 0.05)
 
 
+class Theme(unittest.TestCase):
+    """The switch is CSS only: three radios, :has on the root, a white print override."""
+
+    def setUp(self):
+        self.html = render()
+        self.css = self.html.split("<style>")[1].split("</style>")[0]
+
+    def test_three_states_without_any_script(self):
+        self.assertNotIn("<script", self.html.lower())
+        self.assertEqual(re.findall(r'id="th-(auto|light|dark)"', self.html), ["auto", "light", "dark"])
+        for state in ("auto", "light", "dark"):
+            self.assertIn('for="th-%s"' % state, self.html)
+
+    def test_each_radio_sits_right_before_its_label(self):
+        # `input:checked + label` is the selected pill: adjacency is part of the mechanism.
+        self.assertRegex(self.html, r'id="th-auto" checked><label for="th-auto"')
+        self.assertRegex(self.html, r'id="th-light"><label for="th-light"')
+        self.assertRegex(self.html, r'id="th-dark"><label for="th-dark"')
+
+    def test_the_system_setting_is_the_default(self):
+        self.assertIn("prefers-color-scheme:dark", self.css)
+        self.assertIn(":root:has(#th-dark:checked)", self.css)
+        self.assertIn(":root:has(#th-light:checked)", self.css)
+
+    def test_both_themes_define_the_same_tokens(self):
+        light_part, dark_part = self.css.split("@media (prefers-color-scheme:dark)")
+        light = _variables(light_part)
+        dark = _variables(dark_part.split("}}")[0])
+        self.assertEqual(sorted(light), sorted(dark))
+        for token in ("bg", "card", "ink", "muted", "accent"):
+            self.assertNotEqual(light[token], dark[token], token)
+
+    def test_print_is_light_whatever_is_selected(self):
+        self.assertIn("@media print", self.css)
+        self.assertIn(":root:has(#th-light:checked),:root:has(#th-dark:checked)", self.css)
+
+
+class Sections(unittest.TestCase):
+    """Every section says what it answers, and every one is reachable from the contents."""
+
+    def test_every_section_has_a_description(self):
+        html = render(with_findings())
+        anchors = re.findall(r"<h2 id='([a-z]+)'>", html)
+        self.assertGreaterEqual(len(anchors), 6)
+        for anchor in anchors:
+            self.assertTrue(report.DESC.get(anchor), anchor)
+            block = html.split("id='%s'" % anchor)[1][:200]
+            self.assertIn("<p class='desc'>", block, anchor)
+            self.assertIn("href='#%s'" % anchor, html, anchor)
+
+    def test_the_summary_is_linked_too(self):
+        self.assertIn("href='#summary'", render())
+
+
 if __name__ == "__main__":
     unittest.main()

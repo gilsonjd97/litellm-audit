@@ -4,7 +4,7 @@
     python3 tests/run_tests.py --log tests.log  # the same, also written to tests.log
     python3 tests/run_tests.py -k collector     # only tests whose name contains «collector»
 
-Warnings about unclosed files or sockets are turned into errors, as in CI.
+Warnings about unclosed files or sockets are turned into errors.
 """
 
 import argparse

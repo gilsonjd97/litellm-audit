@@ -54,7 +54,9 @@ def evidence(origin="internal"):
         "anonymous": {route: probe() for route in ANONYMOUS_ROUTES},
         "unknown_key": probe(),
         "ui": {"status": 200, "location": None, "bytes": 21407, "title": "LiteLLM Dashboard", "login_status": 200,
-               "login_location": None, "http_downgrade": None},
+               "login_location": None, "login_title": "LiteLLM Dashboard", "slash_status": 200,
+               "slash_location": None, "http_downgrade": None, "http_downgrade_trailing": False, "plain": None,
+               "login_plain_refs": [], "hsts": None},
         "tls": {"scheme": "https", "host": "litellm.example.com", "valid": True, "days_to_expiry": 80,
                 "tls_version": "TLSv1.3"},
         "keys": [

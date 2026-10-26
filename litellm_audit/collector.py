@@ -23,6 +23,7 @@ import urllib.request
 from collections import namedtuple
 
 from . import SCHEMA, USER_AGENT
+from .controls import version_key
 from .text import plural
 
 Response = namedtuple("Response", "status data text truncated location retry_after")
@@ -32,7 +33,6 @@ PAGE_SIZE = 100
 ADDRESS_TIMEOUT = 5.0
 RETRY_STATUS = (429, 502, 503, 504)
 MAX_RETRY_WAIT = 30.0
-VERSION_PATTERN = re.compile(r"^\d+\.\d+\.\d+([.+\-][0-9A-Za-z.\-]+)?$")
 UNKNOWN_KEY = "sk-litellm-audit-nonexistent-key-0000"
 
 # api_key values that are not secrets (local backends usually accept any value).
@@ -118,6 +118,7 @@ class Client:
         plain, secure = _connections(self.memory)
         self.opener = urllib.request.build_opener(_NoRedirects, plain(), secure(context=self.ctx))
         self.version_header = None
+        self.hsts = None  # the policy the audited host last sent, None while no answer carried one
 
     def get(self, path, params=None, auth=True, key=None):
         url = self.base + path
@@ -144,16 +145,24 @@ class Client:
         if v and not self.version_header:
             self.version_header = v.strip()
 
+    def _note_hsts(self, url, headers):
+        # Only a policy received over TLS counts: a header added on the plain address is worthless.
+        h = headers.get("Strict-Transport-Security") if headers and url.startswith("https://") else None
+        if h and self.hsts is None:
+            self.hsts = h.strip()
+
     def _once(self, url, headers):
         req = urllib.request.Request(url, headers=headers, method="GET")
         location = retry_after = None
         try:
             with self.opener.open(req, timeout=self.timeout) as r:
                 self._note_version(r.headers)
+                self._note_hsts(url, r.headers)
                 status, raw = r.status, r.read(MAX_BODY + 1)
         except urllib.error.HTTPError as e:
             status = e.code
             self._note_version(e.headers)
+            self._note_hsts(url, e.headers)
             if e.headers:
                 location, retry_after = e.headers.get("Location"), _retry_after(e.headers)
             try:
@@ -481,25 +490,85 @@ def _probe(client, path, key=None):
             "litellm": "litellm_" in (r.text or "").lower()}
 
 
+def _title(text):
+    m = re.search(r"<title[^>]*>(.*?)</title>", text or "", re.S | re.I)
+    return re.sub(r"\s+", " ", m.group(1)).strip()[:80] if m else None
+
+
+_PLAIN_REF = re.compile(r"""(?:href|src|action|formaction)\s*=\s*["']?(http://[^"'\s>]+)""", re.I)
+
+
+def _plain_refs(html):
+    """Absolute http:// addresses the login page itself asks the browser to load, in order, at most five.
+
+    A page that only redirects is one thing; a page whose form posts or whose scripts load over http://
+    is another, because the credentials themselves go in clear.
+    """
+    out = []
+    for m in _PLAIN_REF.finditer(html or ""):
+        url = m.group(1)
+        if url not in out:
+            out.append(url)
+        if len(out) == 5:
+            break
+    return out
+
+
 def _ui_probe(client):
-    """What the UI serves without a session: only status, size and title, never the HTML."""
+    """What the UI serves without a session: only status, size and title, never the HTML.
+
+    /ui/login/ is the address a browser lands on. LiteLLM answers /ui/login without the slash with
+    a 307 to /ui/login/, so that answer is kept apart: it says how the app builds URLs, not what a
+    page does.
+    """
     r = client.get("/ui/", auth=False)
-    login = client.get("/ui/login", auth=False)
-    m = re.search(r"<title[^>]*>(.*?)</title>", r.text or "", re.S | re.I)
-    return {"status": r.status, "location": r.location, "bytes": len(r.text or ""),
-            "title": re.sub(r"\s+", " ", m.group(1)).strip()[:80] if m else None,
-            "login_status": login.status, "login_location": login.location}
+    login = client.get("/ui/login/", auth=False)
+    slash = client.get("/ui/login", auth=False)
+    return {"status": r.status, "location": r.location, "bytes": len(r.text or ""), "title": _title(r.text),
+            "login_status": login.status, "login_location": login.location, "login_title": _title(login.text),
+            "login_plain_refs": _plain_refs(login.text),
+            "slash_status": slash.status, "slash_location": slash.location, "hsts": client.hsts}
 
 
 def http_downgrade(base, ui):
-    """Absolute redirect to http:// from an https:// base (the reverse proxy does not forward the scheme)."""
+    """(location, from_the_trailing_slash) when an https:// browser is sent to http://, else (None, False).
+
+    Only an address a browser lands on counts as a page: /ui/ and the canonical /ui/login/. The
+    redirect from /ui/login (no slash) is the same misconfiguration — the app does not see that it
+    is behind TLS, so it writes an absolute http:// Location — but no page of the UI does it, so it
+    is reported apart from a page that really answers over plain HTTP.
+    """
     if not base.startswith("https://"):
-        return None
-    for field in ("login_location", "location"):
+        return None, False
+    for field in ("location", "login_location"):
         loc = (ui or {}).get(field) or ""
         if loc.startswith("http://"):
-            return loc
-    return None
+            return loc, False
+    loc = (ui or {}).get("slash_location") or ""
+    return (loc, True) if loc.startswith("http://") else (None, False)
+
+
+def plain_end(client, url):
+    """What the plain-HTTP address of a downgraded redirect answers. No credentials are sent.
+
+    A browser that follows the redirect goes there, so this is what a user would get. Only the
+    audited host is contacted: a redirect naming another host is recorded, never requested.
+    """
+    u = urllib.parse.urlsplit(url)
+    host = (urllib.parse.urlsplit(client.base).hostname or "").lower()
+    if (u.hostname or "").lower() != host:
+        return {"url": url, "checked": False, "why": "another host (%s) is not contacted" % (u.hostname or "?")}
+    plain = Client("http://" + (u.netloc or host), key=None, timeout=min(client.timeout, 10.0), retries=0,
+                   insecure=client.insecure)
+    path = u.path or "/"
+    start = time.monotonic()
+    r = plain.get(path, auth=False)
+    if client.trace:  # the full URL, because this is the one request that is not https
+        client.trace("http://%s%s" % (u.netloc or host, path), None, "no credentials", r,
+                     int((time.monotonic() - start) * 1000), 0)
+    text = r.text or ""
+    return {"url": url, "checked": True, "status": r.status, "location": r.location, "bytes": len(text),
+            "title": _title(text), "serves_content": bool(r.status == 200 and text.strip())}
 
 
 def _detect_version(client, readiness):
@@ -518,7 +587,7 @@ def _detect_version(client, readiness):
         if not v:
             continue
         v = str(v).strip()
-        if VERSION_PATTERN.match(v):
+        if version_key(v) is not None and "." in v:
             return {"value": v, "source": source}
         discarded.append("%s returned «%s», which does not look like a LiteLLM version" % (source, v[:40]))
     return {"value": None, "source": None, "discarded": discarded}
@@ -587,8 +656,12 @@ def collect(client, max_items=10000, max_key_info=500, anonymous_probes=True, or
         step("Probing routes without credentials")
         ev["anonymous"] = {path: _probe(client, path) for path in ANONYMOUS_ROUTES}
         ev["unknown_key"] = _probe(client, "/key/list", key=UNKNOWN_KEY)
-        ev["ui"] = _ui_probe(client)
-        ev["ui"]["http_downgrade"] = http_downgrade(client.base, ev["ui"])
+        ui = _ui_probe(client)
+        ui["http_downgrade"], ui["http_downgrade_trailing"] = http_downgrade(client.base, ui)
+        if ui["http_downgrade"]:
+            step("  → the UI sends browsers to %s; checking what that address answers" % ui["http_downgrade"])
+            ui["plain"] = plain_end(client, ui["http_downgrade"])
+        ev["ui"] = ui
     else:
         ev["anonymous"] = ev["unknown_key"] = ev["ui"] = None
     step("Checking the TLS certificate")

@@ -84,30 +84,63 @@ def internal_host(host, cfg=None):
     return "." not in host and cfg.get("bare_hostnames_are_internal", True)
 
 
-def version_tuple(v):
-    m = re.match(r"\s*v?(\d+(?:\.\d+)*)", str(v or ""))
-    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+# PEP 440 subset: release, pre-release (a/b/rc), post-release and dev release; a local part (+…) is ignored.
+_VERSION = re.compile(
+    r"^\s*v?(?P<release>\d+(?:\.\d+)*)"
+    r"(?:[-_.]?(?P<pre>a|alpha|b|beta|c|rc|pre|preview)[-_.]?(?P<pre_n>\d*))?"
+    r"(?:[-_.]?(?:post|rev|r)[-_.]?(?P<post_n>\d*))?"
+    r"(?:[-_.]?dev[-_.]?(?P<dev_n>\d*))?"
+    r"(?:\+[0-9a-z.\-_]*)?\s*$", re.I)
+_PRE_RANK = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "c": 2, "rc": 2, "pre": 2, "preview": 2}
 
 
-def _pad(t, n):
-    return t + (0,) * (n - len(t))
+def version_key(v):
+    """Sortable key of a version, or None if it cannot be read as one.
+
+    1.107.0rc1, 1.107.0.dev3 and 1.107.0.post1 are different releases from 1.107.0: an advisory for
+    1.107.0 must not match them. Order: dev < a < b < rc < final < post, as in PEP 440.
+    """
+    m = _VERSION.match(str(v or ""))
+    if not m:
+        return None
+    release = tuple(int(x) for x in m.group("release").split("."))
+    while len(release) > 1 and release[-1] == 0:
+        release = release[:-1]  # 1.107 == 1.107.0
+    pre, post, dev = m.group("pre"), m.group("post_n"), m.group("dev_n")
+    if pre:
+        pre_key = (_PRE_RANK[pre.lower()], int(m.group("pre_n") or 0))
+    elif dev is not None and post is None:
+        pre_key = (-1, 0)  # 1.0.dev1 comes before 1.0a1
+    else:
+        pre_key = (3, 0)  # final release
+    post_key = -1 if post is None else int(post or 0)
+    dev_key = float("inf") if dev is None else int(dev or 0)
+    return release, pre_key, post_key, dev_key
+
+
+def _cmp(a, b):
+    n = max(len(a[0]), len(b[0]))
+    ka = (a[0] + (0,) * (n - len(a[0])),) + a[1:]
+    kb = (b[0] + (0,) * (n - len(b[0])),) + b[1:]
+    return (ka > kb) - (ka < kb)
 
 
 def affected_by(version, advisories):
-    """The advisory that covers the version, by exact version or by [from, to] range; None otherwise."""
-    current = version_tuple(version)
+    """The advisory that covers the version, by exact version or by [from, to] range (both included); None otherwise.
+
+    An unreadable version is never "not affected": callers must check version_key() first.
+    """
+    current = version_key(version)
     if current is None:
         return None
     for a in advisories:
         if a.get("version") is not None:
-            other = version_tuple(a["version"])
-            n = max(len(current), len(other))
-            if _pad(current, n) == _pad(other, n):
+            other = version_key(a["version"])
+            if other is not None and _cmp(current, other) == 0:
                 return a
             continue
-        low, high = version_tuple(a.get("from")), version_tuple(a.get("to"))
-        n = max(len(current), len(low or ()), len(high or ()))
-        if (low is None or _pad(current, n) >= _pad(low, n)) and (high is None or _pad(current, n) <= _pad(high, n)):
+        low, high = version_key(a.get("from")), version_key(a.get("to"))
+        if (low is None or _cmp(current, low) >= 0) and (high is None or _cmp(current, high) <= 0):
             return a
     return None
 
@@ -300,6 +333,10 @@ def compromised_version(ctx):
                             "D2.04, reopen it for the audit: this control takes precedence."
                             % ctx.ev["errors"].get("version", "/health/readiness does not include it"))
     clean = str(ver).split("+")[0].strip()
+    if version_key(clean) is None:
+        # Never conclude "not compromised" from a version that cannot be compared.
+        return not_verified("The LiteLLM version «%s» (read from %s) cannot be compared with the advisories."
+                            % (clean[:40], source))
     advisories = ctx.compromised_advisories()
     if not advisories:
         return not_verified("There is no list of compromised versions (compromised_versions in the catalog).")
@@ -311,8 +348,20 @@ def compromised_version(ctx):
                       [clean] + ([a["source"]] if a.get("source") else []),
                       title="Compromised version running: %s" % clean)
     updated = (ctx.catalog.get("compromised_versions") or {}).get("updated")
-    return passed("Version %s (read from %s) is not among the known compromised versions%s."
-                  % (clean, source, " (list updated %s)" % updated if updated else ""))
+    age = list_age_days(updated, ctx.now.date())
+    limit = ctx.cfg.get("compromised_list_max_age_days", 30)
+    stale = (" The list is %d days old (more than %d): check the LiteLLM security advisories before relying on "
+             "this result." % (age, limit)) if age is not None and age > limit else ""
+    return passed("Version %s (read from %s) is not among the known compromised versions (list updated %s).%s"
+                  % (clean, source, updated or "on an unrecorded date", stale))
+
+
+def list_age_days(updated, today):
+    """Days since the compromised-version list was last reviewed, or None if the date is missing or unreadable."""
+    try:
+        return (today - dt.date.fromisoformat(str(updated)[:10])).days
+    except ValueError:
+        return None
 
 
 # ----------------------------------------------------------------- D2
@@ -451,10 +500,16 @@ def admin_ui(ctx):
     size = ("%.0f KB" % (n / 1024.0)) if n >= 1024 else ("%d bytes" % n)
     what = ("The UI answers 200%s" % (" («%s», %s)" % (title, size) if title else "") if st == 200
             else "The UI answers %s towards %s" % (st, ui.get("location") or "?"))
-    open_routes, _ = _exposure(anon, MANAGEMENT)
-    note = (" The management API also answers without credentials (%s): see D2.01." % ", ".join(open_routes)
-            if open_routes else " The management API requires credentials, so without a session only the login "
-                                "screen is reachable, not the panel.")
+    open_routes, unclear = _exposure(anon, MANAGEMENT)
+    if open_routes:
+        note = " The management API also answers without credentials (%s): see D2.01." % ", ".join(open_routes)
+    elif unclear:
+        # Only what was observed: a 5xx or a gateway page does not show that credentials are required.
+        note = (" Whether the management API requires credentials could not be checked (%s), so it is not known "
+                "whether a session is needed to reach the panel." % ", ".join(unclear))
+    else:
+        note = (" The management API requires credentials, so without a session only the login screen is "
+                "reachable, not the panel.")
     origin = (ctx.ev.get("meta") or {}).get("origin")
     if origin == "external":
         return failed("%s from outside the internal network: the administration entry point is published on the "
@@ -467,21 +522,58 @@ def admin_ui(ctx):
                         "external to evaluate the exposure." % (what, note))
 
 
-@control("D2.07")
-def tls(ctx):
-    t = ctx.ev.get("tls") or {}
-    # These two checks do not depend on the certificate, so --insecure or an outbound
-    # proxy (which leave the certificate unchecked) must not hide them.
-    if t.get("scheme") == "http":
-        if internal_host(t.get("host"), ctx.cfg):
-            return not_verified("The audit used HTTP against an internal host; the TLS users see cannot be evaluated "
-                                "from here.")
-        return failed("The proxy is served over plain HTTP: keys travel in clear.", [ctx.ev["meta"]["url"]])
-    downgrade = (ctx.ev.get("ui") or {}).get("http_downgrade")
-    if downgrade:
-        return failed("The audit uses HTTPS, but the UI redirects to plain HTTP (%s): the login and the session "
-                      "cookie would travel in clear. Usually the reverse proxy does not send X-Forwarded-Proto: "
-                      "https; enable HSTS as well." % downgrade, [downgrade], title="The UI redirects to plain HTTP")
+def _plain_end_note(plain):
+    if plain is None:
+        return "this evidence did not request that address; it was collected before the probe existed"
+    if plain.get("checked") is False:
+        return "it belongs to another host, so it was not requested"
+    if plain.get("status") is None:
+        return "nothing answers at that address, so a browser either fails there or is intercepted"
+    loc = plain.get("location") or ""
+    if loc.startswith("https://"):
+        return "the plain address only answers a redirect back to %s, so no page is served in clear" % loc
+    return "the plain address answers HTTP %s, which is not a page of the UI" % plain.get("status")
+
+
+def _hsts_note(ui):
+    h = ui.get("hsts")
+    if h:
+        return "Strict-Transport-Security covers the host («%s»), so a browser that has seen it upgrades that hop " \
+               "before sending anything" % h
+    if h is None:
+        return "no answer of the host carries Strict-Transport-Security, so nothing upgrades that hop"
+    return "it cannot be told whether a browser upgrades that hop"
+
+
+def _downgrade(ui, downgrade):
+    """The app builds absolute http:// URLs although the audit is on https: it does not see the proxy."""
+    plain = ui.get("plain")
+    if (plain or {}).get("serves_content"):
+        return failed("The audit uses HTTPS, but the UI sends the browser to %s, which answers over plain HTTP "
+                      "(HTTP %s, %d bytes%s): the login form and the session cookie would travel in clear. Pass "
+                      "X-Forwarded-Proto: https from the reverse proxy and enable HSTS."
+                      % (downgrade, plain.get("status"), plain.get("bytes") or 0,
+                         ", «%s»" % plain["title"] if plain.get("title") else ""),
+                      [downgrade], title="The UI sends users to plain HTTP")
+    refs = ui.get("login_plain_refs") or []
+    if refs:
+        return failed("The audit uses HTTPS, but the login page asks the browser for %s over plain HTTP. The login "
+                      "form and the session cookie would travel in clear. Pass X-Forwarded-Proto: https from the "
+                      "reverse proxy and remove the absolute http:// addresses from the UI." % ", ".join(refs),
+                      refs[:5], title="The login page loads content over plain HTTP")
+    what = ("GET /ui/login without the trailing slash" if ui.get("http_downgrade_trailing")
+            else "a page of the UI")
+    return failed("The audit uses HTTPS and the page the browser ends on is https too, but the app builds absolute "
+                  "http:// URLs: it writes %s for %s, and a browser that asks for that address follows the hop in "
+                  "clear before the login page is served (%s). The page itself references no http:// address, so "
+                  "no form post or asset goes in clear; %s. Pass X-Forwarded-Proto: https from the reverse proxy "
+                  "so the app builds https:// links, and enable HSTS."
+                  % (downgrade, what, _plain_end_note(plain), _hsts_note(ui)),
+                  [downgrade], severity="medium", title="The UI writes http:// redirects")
+
+
+def _certificate(t, cfg):
+    """Result of the certificate check alone: pass, fail or not_verified."""
     if t.get("scheme") != "https":
         return not_verified("There is no TLS data for the audited URL.")
     if t.get("skipped"):
@@ -494,10 +586,43 @@ def tls(ctx):
     if "connection_error" in t or t.get("valid") is not True:
         return not_verified("The certificate could not be inspected: %s" % t.get("connection_error", "no data"))
     days = t.get("days_to_expiry")
-    if days is not None and days < ctx.cfg.get("cert_warning_days", 21):
+    if days is not None and days < cfg.get("cert_warning_days", 21):
         return failed("The certificate expires in %d days." % days, severity="medium",
                       title="The TLS certificate expires soon")
     return passed("HTTPS with a valid certificate (%s, expires in %s days)." % (t.get("tls_version"), days))
+
+
+# A failure without its own severity takes the catalog's, which for D2.07 is high.
+_TLS_RANK = {"critical": 0, "high": 1, None: 1, "medium": 2, "low": 3, "info": 4}
+
+
+@control("D2.07")
+def tls(ctx):
+    """TLS of the proxy as users reach it.
+
+    The plain-HTTP and downgrade checks do not depend on the certificate, so --insecure or an
+    outbound proxy (which leave the certificate unchecked) must not hide them. The opposite holds
+    too: a downgrade must not hide a certificate problem, so both are reported and the more
+    severe one sets the severity.
+    """
+    t = ctx.ev.get("tls") or {}
+    if t.get("scheme") == "http":
+        if internal_host(t.get("host"), ctx.cfg):
+            return not_verified("The audit used HTTP against an internal host; the TLS users see cannot be evaluated "
+                                "from here.")
+        return failed("The proxy is served over plain HTTP: keys travel in clear.", [ctx.ev["meta"]["url"]])
+    cert = _certificate(t, ctx.cfg)
+    downgrade = (ctx.ev.get("ui") or {}).get("http_downgrade")
+    if not downgrade:
+        return cert
+    down = _downgrade(ctx.ev.get("ui") or {}, downgrade)
+    if cert["state"] != "fail":
+        down["detail"] += " Certificate: %s" % cert["detail"]
+        return down
+    worst, other = sorted((down, cert), key=lambda r: _TLS_RANK.get(r["severity"], 1))
+    return failed("%s Also: %s" % (worst["detail"], other["detail"]),
+                  worst["evidence"] + [x for x in other["evidence"] if x not in worst["evidence"]],
+                  severity=worst["severity"], title="%s; %s" % (worst["title"], other["title"].lower()))
 
 
 # ----------------------------------------------------------------- D3
@@ -1099,7 +1224,8 @@ def default_guardrails(ctx):
     if nv:
         return nv
     if not g:
-        return failed("No guardrails are configured.")
+        return not_applicable("No guardrails are configured, so none can be on by default. The missing guardrails "
+                              "are counted once, in D6.01 and D6.02.")
     on = [x["name"] for x in g if x.get("default_on")]
     if not on:
         return failed("No guardrail is on by default: they only apply when the request asks for them.",

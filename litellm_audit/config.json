@@ -33,8 +33,9 @@
   "cert_warning_days": 21,
   "team_name_pattern": "^[a-z0-9]+(-[a-z0-9]+)+$",
 
-  "_compromised": "Compromised-version advisories added to the catalog's, same format: {\"version\": \"1.2.3\"} or {\"from\": \"1.2.0\", \"to\": \"1.2.5\"}, plus reason and source.",
+  "_compromised": "Compromised-version advisories added to the catalog's, same format: {\"version\": \"1.2.3\"} or {\"from\": \"1.2.0\", \"to\": \"1.2.5\"}, plus «reason» and «source» (required: the https:// link of the advisory). compromised_list_max_age_days: warn when the catalog list has not been reviewed for longer.",
   "extra_compromised_versions": [],
+  "compromised_list_max_age_days": 30,
 
   "_exceptions": "Accepted risks. Required: reason, owner and expires (YYYY-MM-DD); granted is optional. An expired or incomplete exception is not applied and the failure counts again.",
   "exceptions": {

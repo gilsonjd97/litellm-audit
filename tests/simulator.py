@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ADMIN_KEY = "sk-admin-test-0001"
 TOKENS = ["sk-" + c * 61 for c in "ab"]
 
-Raw = namedtuple("Raw", "status body content_type")
+Raw = namedtuple("Raw", "status body content_type headers", defaults=(None,))
 LOGIN_PAGE = Raw(200, "<!doctype html><html><head><title>Sign in</title></head><body>Login</body></html>", "text/html")
 METRICS = Raw(200, "# HELP litellm_requests_total Requests\n# TYPE litellm_requests_total counter\n"
                    "litellm_requests_total 3\n", "text/plain")
@@ -130,7 +130,7 @@ class Simulator:
                 self.send_response(answer.status)
                 self.send_header("Content-Type", answer.content_type)
                 self.send_header("Content-Length", str(len(body)))
-                for k, v in dict(sim.headers, **(extra or {})).items():
+                for k, v in dict(sim.headers, **(answer.headers or {}), **(extra or {})).items():
                     self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(body)

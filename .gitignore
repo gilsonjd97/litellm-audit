@@ -5,9 +5,6 @@ report_*.html
 results_*.json
 evidence_*.json
 
-# Output of tools/verify_p7.py
-p7_*.json
-
 # Logs
 *.log
 

@@ -265,7 +265,7 @@ class Comparison(WithOutput):
     def test_other_schema_is_refused(self):
         earlier = os.path.join(self.tmp, "old.json")
         with open(earlier, "w") as f:
-            json.dump({"schema": 1, "controls": [{"id": "D3.01", "estado": "cumple"}]}, f)
+            json.dump({"schema": 1, "controls": [{"id": "D3.01", "state": "pass"}]}, f)
         code, out = run_main(["--url", "http://127.0.0.1:9", "--compare", earlier, "--output", self.output])
         self.assertEqual(code, 2)
         self.assertIn("schema 1", out)
@@ -353,6 +353,14 @@ class InputErrors(WithOutput):
         code, out = run_main(["--url", "http://litellm.example.com", "--output", self.output])
         self.assertEqual(code, 2)
         self.assertIn("plain HTTP", out)
+
+    def test_url_with_credentials_or_query_is_refused_without_echoing_secret(self):
+        for bad_url in ("https://admin:supersecret@litellm.example.com", "https://litellm.example.com?token=supersecret"):
+            with self.subTest(url=bad_url):
+                code, out = run_main(["--url", bad_url, "--output", self.output])
+                self.assertEqual(code, 2)
+                self.assertIn("must not contain credentials", out)
+                self.assertNotIn("supersecret", out)
 
     def test_invalid_json_without_traceback(self):
         bad = os.path.join(self.tmp, "bad.json")

@@ -147,7 +147,7 @@ class Client:
 
     def _note_hsts(self, url, headers):
         # Only a policy received over TLS counts: a header added on the plain address is worthless.
-        h = headers.get("Strict-Transport-Security") if headers and url.startswith("https://") else None
+        h = headers.get("Strict-Transport-Security") if headers and url.lower().startswith("https://") else None
         if h and self.hsts is None:
             self.hsts = h.strip()
 
@@ -164,7 +164,9 @@ class Client:
             self._note_version(e.headers)
             self._note_hsts(url, e.headers)
             if e.headers:
-                location, retry_after = e.headers.get("Location"), _retry_after(e.headers)
+                raw_loc = e.headers.get("Location")
+                location = sanitize_url(raw_loc)[0] if raw_loc else None
+                retry_after = _retry_after(e.headers)
             try:
                 raw = e.read(100_000)
             except Exception:
@@ -225,7 +227,7 @@ def paginate(client, path, params, keys, max_items):
             # repeats an earlier one means the API ignores the page parameter.
             if not batch:
                 return items, None
-            mark = json.dumps(batch, sort_keys=True, default=str)
+            mark = hashlib.sha256(json.dumps(batch, sort_keys=True, default=str).encode("utf-8")).digest()
             if mark in seen:
                 if page == 2 and len(first) < PAGE_SIZE:
                     return items, None
@@ -361,8 +363,8 @@ def _clean_model(m):
         "access_groups": mi.get("access_groups") or [],
         "id": mi.get("id"),
         # Fields a team may add to model_info to classify the model.
-        "model_info_flags": {f: mi.get(f) for f in ("experimental", "unguarded", "uncensored", "restricted", "tags",
-                                                    "description") if mi.get(f) not in (None, "", [])},
+        "model_info_flags": {f: mi.get(f) for f in ("experimental", "unguarded", "uncensored", "tags")
+                             if mi.get(f) not in (None, "", [])},
     }
 
 
@@ -538,14 +540,14 @@ def http_downgrade(base, ui):
     is behind TLS, so it writes an absolute http:// Location — but no page of the UI does it, so it
     is reported apart from a page that really answers over plain HTTP.
     """
-    if not base.startswith("https://"):
+    if not base.lower().startswith("https://"):
         return None, False
     for field in ("location", "login_location"):
         loc = (ui or {}).get(field) or ""
-        if loc.startswith("http://"):
+        if loc.lower().startswith("http://"):
             return loc, False
     loc = (ui or {}).get("slash_location") or ""
-    return (loc, True) if loc.startswith("http://") else (None, False)
+    return (loc, True) if loc.lower().startswith("http://") else (None, False)
 
 
 def plain_end(client, url):
@@ -709,8 +711,15 @@ def collect(client, max_items=10000, max_key_info=500, anonymous_probes=True, or
         errors["callbacks"] = err
     else:
         alerts = data.get("alerts")
-        ev["callbacks"] = {"callbacks": [c.get("name") if isinstance(c, dict) else str(c) for c in data["callbacks"]],
-                           "alerts": len(alerts) if isinstance(alerts, list) else None}
+        names = []
+        for c in data["callbacks"]:
+            if isinstance(c, dict):
+                cb_name = c.get("name") or c.get("callback_name")
+                if cb_name is not None:
+                    names.append(str(cb_name))
+            elif c is not None:
+                names.append(str(c))
+        ev["callbacks"] = {"callbacks": names, "alerts": len(alerts) if isinstance(alerts, list) else None}
 
     step("  → callbacks %s" % ("read" if ev["callbacks"] is not None else "NOT read: %s" % errors["callbacks"]))
     # Last, so the x-litellm-version header may have arrived with any earlier response.

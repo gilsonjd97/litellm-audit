@@ -23,9 +23,12 @@ SOURCE_LABELS = {"api": "API", "api_phase2": "API (phase 2)", "pypi": "PyPI", "d
 OUT_OF_SCOPE = {"deployment"}
 EXCEPTION_FIELDS = ("reason", "owner", "expires")
 LIST_SETTINGS = ("experimental_words", "unguarded_words", "approved_models", "experimental_teams", "unguarded_users",
-                 "long_context_teams", "internal_domains")
+                 "long_context_teams", "internal_domains", "log_callbacks")
 NUMBER_SETTINGS = ("max_admins", "max_keys_per_admin", "unused_days", "rotation_days", "unguarded_key_max_days",
                    "cert_warning_days", "long_context_threshold", "compromised_list_max_age_days")
+KNOWN_CONFIG_KEYS = frozenset(LIST_SETTINGS + NUMBER_SETTINGS + (
+    "edition", "origin", "experimental_prefix", "bare_hostnames_are_internal", "user_models_limit_keys",
+    "team_name_pattern", "extra_compromised_versions", "exceptions"))
 
 
 class InvalidInput(ValueError):
@@ -92,7 +95,10 @@ def validate_catalog(cat):
         raise InvalidInput("The catalog", ["it is not a JSON object"])
     problems = ["missing key «%s»" % k for k in ("version", "domains", "controls", "scoring") if k not in cat]
 
-    s = cat.get("scoring") or {}
+    s = cat.get("scoring")
+    if not isinstance(s, dict):
+        problems.append("«scoring» must be a JSON object")
+        s = {}
     for field in ("points", "domain_cap"):
         table = s.get(field)
         if not isinstance(table, dict) or set(table) != set(SEVERITIES) or not all(_number(v, 0) for v in table.values()):
@@ -102,8 +108,12 @@ def validate_catalog(cat):
         if not _number(s.get(field), 0, 100):
             problems.append("scoring.%s must be a number between 0 and 100" % field)
 
+    raw_domains = cat.get("domains")
+    if raw_domains is not None and not isinstance(raw_domains, list):
+        problems.append("«domains» must be a list")
+        raw_domains = []
     domains = set()
-    for d in cat.get("domains") or []:
+    for d in raw_domains or []:
         did = d.get("id") if isinstance(d, dict) else None
         if not did:
             problems.append("a domain has no id")
@@ -116,8 +126,12 @@ def validate_catalog(cat):
         if not d.get("name"):
             problems.append("domain %s: missing «name»" % did)
 
+    raw_controls = cat.get("controls")
+    if raw_controls is not None and not isinstance(raw_controls, list):
+        problems.append("«controls» must be a list")
+        raw_controls = []
     seen = set()
-    for c in cat.get("controls") or []:
+    for c in raw_controls or []:
         cid = c.get("id") if isinstance(c, dict) else None
         if not cid:
             problems.append("a control has no id")
@@ -177,11 +191,14 @@ def validate_config(cfg):
     for key in ("bare_hostnames_are_internal", "user_models_limit_keys"):
         if key in cfg and not isinstance(cfg[key], bool):
             problems.append("«%s» must be true or false" % key)
-    if cfg.get("team_name_pattern"):
-        try:
-            re.compile(cfg["team_name_pattern"])
-        except re.error as e:
-            problems.append("«team_name_pattern» is not a valid regular expression: %s" % e)
+    if cfg.get("team_name_pattern") is not None:
+        if not isinstance(cfg["team_name_pattern"], str):
+            problems.append("«team_name_pattern» must be a regular expression string")
+        elif cfg["team_name_pattern"]:
+            try:
+                re.compile(cfg["team_name_pattern"])
+            except re.error as e:
+                problems.append("«team_name_pattern» is not a valid regular expression: %s" % e)
     if cfg.get("extra_compromised_versions") is not None:
         problems += _check_advisories(cfg["extra_compromised_versions"], "extra_compromised_versions")
     if not isinstance(cfg.get("exceptions", {}), dict):
@@ -228,6 +245,9 @@ def exceptions(cfg, today):
 def config_notices(catalog, cfg, today, warn_days=30):
     ids = {c["id"] for c in catalog["controls"]}
     notices = []
+    for k in sorted(cfg):
+        if not str(k).startswith("_") and k not in KNOWN_CONFIG_KEYS:
+            notices.append("Unknown configuration key «%s» (ignored; check for typos)." % k)
     updated = (catalog.get("compromised_versions") or {}).get("updated")
     age, limit = list_age_days(updated, today), cfg.get("compromised_list_max_age_days", 30)
     if age is not None and age > limit:
@@ -377,8 +397,10 @@ def score(catalog, results):
                                 "needed for more)." % (value, coverage, s["min_coverage_above_c"])})
     final, applied = mean, None
     if caps:
-        applied = min(caps, key=lambda c: c["value"])
-        final = min(mean, applied["value"])
+        lowest = min(caps, key=lambda c: c["value"])
+        if lowest["value"] < mean:
+            applied = lowest
+            final = lowest["value"]
     if coverage < s["min_coverage_for_grade"]:
         final = None
         applied = {"value": None, "kind": "no_grade", "controls": [],

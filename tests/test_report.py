@@ -220,6 +220,16 @@ class Sections(unittest.TestCase):
     def test_the_summary_is_linked_too(self):
         self.assertIn("href='#summary'", render())
 
+    def test_legend_uses_catalog_scoring_thresholds(self):
+        import copy
+        cat = copy.deepcopy(CATALOG)
+        cat["scoring"].update(max_score_with_critical=42, min_coverage_above_c=60,
+                              max_score_low_coverage=70, min_coverage_for_grade=30)
+        ev = evidence()
+        results, ctx = engine.evaluate(cat, ev, config(), now=NOW)
+        html = report.render(cat, results, engine.score(cat, results), ctx, config(), ev)
+        self.assertIn("A critical failure caps it at 42; coverage below 60 % caps it at 70; coverage below 30 %", html)
+
 
 if __name__ == "__main__":
     unittest.main()

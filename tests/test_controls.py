@@ -143,6 +143,40 @@ class Caveats(unittest.TestCase):
         self.assertIn("returns no api_key", r["detail"])
 
 
+class Logging(unittest.TestCase):
+    def callbacks(self, names, **cfg):
+        ev = evidence()
+        ev["callbacks"]["callbacks"] = names
+        return check("D7.01", ev, config(**cfg))
+
+    def test_a_custom_handler_is_not_a_log_destination(self):
+        r = self.callbacks(["custom_hook.proxy_handler_instance"])
+        self.assertEqual(r["state"], "not_verified", r["detail"])
+        self.assertIn("log_callbacks", r["detail"])
+
+    def test_a_custom_handler_listed_in_the_configuration_counts(self):
+        r = self.callbacks(["my_logger.proxy_handler_instance"], log_callbacks=["my_logger.proxy_handler_instance"])
+        self.assertEqual(r["state"], "pass", r["detail"])
+
+    def test_callbacks_that_do_not_ship_logs_fail(self):
+        r = self.callbacks(["prometheus"])
+        self.assertEqual(r["state"], "fail", r["detail"])
+        self.assertEqual(r["evidence"], ["prometheus"])
+        self.assertIn("log_callbacks", r["detail"])
+
+    def test_additional_known_integrations_pass_and_blank_config_entries_are_ignored(self):
+        for name in ("loki", "clickhouse", "splunk", "sentry", "langfuse_v3"):
+            with self.subTest(callback=name):
+                self.assertEqual(self.callbacks([name])["state"], "pass")
+        self.assertEqual(self.callbacks([""], log_callbacks=["", "   "])["state"], "fail")
+
+    def test_one_log_destination_among_other_callbacks_passes(self):
+        r = self.callbacks(["prometheus", "custom_hook.proxy_handler_instance", "Langfuse"])
+        self.assertEqual(r["state"], "pass", r["detail"])
+        self.assertIn("Langfuse", r["detail"])
+        self.assertNotIn("prometheus", r["detail"])
+
+
 class Exposure(unittest.TestCase):
     """Only a rejection proves a route is closed; a 200 must carry the route's own content."""
 
@@ -422,6 +456,57 @@ class Keys(unittest.TestCase):
         key(ev, "restricted-ana")["expires"] = ahead(90)
         self.assertEqual(check("D5.11", ev)["state"], "fail")
 
+    def test_team_limit_controls_need_teams_when_team_keys_exist(self):
+        ev = evidence()
+        ev["teams"] = None
+        ev["errors"]["teams"] = "HTTP 500"
+        for cid in ("D3.02", "D3.03", "D3.04"):
+            with self.subTest(control=cid):
+                self.assertEqual(check(cid, ev)["state"], "not_verified")
+
+    def test_access_controls_need_users_for_personal_wildcard_keys(self):
+        ev = evidence()
+        key(ev, "admin-ana")["models"] = []
+        ev["users"] = None
+        ev["errors"]["users"] = "HTTP 500"
+        for cid in ("D3.05", "D5.10", "D5.11", "D5.12"):
+            with self.subTest(control=cid):
+                self.assertEqual(check(cid, ev)["state"], "not_verified")
+
+    def test_blocked_team_denies_model_access(self):
+        ev = evidence()
+        ev["teams"][0]["blocked"] = True
+        ctx = Context(ev, config(), CATALOG, NOW)
+        self.assertIsNone(ctx.reach(key(ev, "app-chat-prod"), "gpt-4o"))
+        self.assertFalse(ctx.full_access(key(ev, "app-chat-prod")))
+        self.assertEqual(ctx.teams_with_access("gpt-4o"), [])
+
+    def test_unused_without_any_dates_is_not_verified(self):
+        ev = evidence()
+        for k in ev["keys"]:
+            k.update(last_active=None, created_at=None)
+        self.assertEqual(check("D3.08", ev)["state"], "not_verified")
+
+    def test_admin_routes_and_missing_admins_in_d3_11(self):
+        ev = evidence()
+        key(ev, "app-chat-prod")["allowed_routes"] = ["/key/generate"]
+        self.assertEqual(check("D3.11", ev)["state"], "fail")
+        ev = evidence()
+        ev["users"] = [u for u in ev["users"] if u["user_role"] != "proxy_admin"]
+        self.assertEqual(check("D3.11", ev)["state"], "not_verified")
+
+    def test_team_alias_and_user_email_in_allowlists(self):
+        ev = evidence()
+        self.assertEqual(check("D5.10", ev, config(experimental_teams=["ai-lab"]))["state"], "pass")
+        self.assertEqual(check("D5.10", ev, config(experimental_teams=["other-team"]))["state"], "fail")
+        model(ev, "gpt-4o")["max_input_tokens"] = 250000
+        self.assertEqual(check("D5.12", ev, config(long_context_teams=["ai-lab"]))["state"], "fail")
+        ev["keys"] = [key(ev, "app-chat-prod")]
+        self.assertEqual(check("D5.12", ev, config(long_context_teams=["ai-lab"]))["state"], "pass")
+        ev = evidence()
+        self.assertEqual(check("D5.11", ev, config(unguarded_users=["ana@example.com"]))["state"], "pass")
+        self.assertEqual(check("D5.11", ev, config(unguarded_users=["other@example.com"]))["state"], "fail")
+
 
 class Models(unittest.TestCase):
     def test_inventory_does_not_match_substrings(self):
@@ -430,16 +515,24 @@ class Models(unittest.TestCase):
                          "openai/gpt-4*")
         self.assertEqual(controls.matches({"model_name": "Qwen3-32B"}, ["qwen3-*"]), "qwen3-*")
 
-    def test_unguarded_flag_accepts_the_legacy_field_name(self):
-        m = controls.classify({"model_name": "x", "model_info_flags": {"sin_guardrails": True}}, config())
-        self.assertTrue(m["unguarded"])
+    def test_unguarded_flag_uses_english_model_info_fields(self):
+        self.assertTrue(controls.classify({"model_name": "x", "model_info_flags": {"unguarded": True}}, config())["unguarded"])
+        self.assertTrue(controls.classify({"model_name": "x", "model_info_flags": {"tags": ["uncensored"]}}, config())["unguarded"])
+        self.assertFalse(controls.classify({"model_name": "x", "model_info_flags": {}}, config())["unguarded"])
 
     def test_internal_host_settings(self):
         self.assertTrue(controls.internal_host("vllm"))
         self.assertFalse(controls.internal_host("vllm", {"bare_hostnames_are_internal": False}))
+        self.assertTrue(controls.internal_host("corp.example", {"internal_domains": ["corp.example"]}))
         self.assertTrue(controls.internal_host("gpu01.corp.example", {"internal_domains": ["corp.example"]}))
+        self.assertFalse(controls.internal_host("api.openai.com", {"internal_domains": ["", "."]}))
         self.assertTrue(controls.internal_host("10.1.2.3"))
         self.assertFalse(controls.internal_host("api.openai.com"))
+
+    def test_plain_http_backend_check_is_case_insensitive(self):
+        ev = evidence()
+        model(ev, "gpt-4o")["api_base"] = "HTTP://api.openai.com/v1"
+        self.assertEqual(check("D5.02", ev)["state"], "fail")
 
     def test_teams_with_access(self):
         ctx = Context(evidence(), config(), CATALOG, NOW)

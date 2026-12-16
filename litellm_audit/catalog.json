@@ -11,7 +11,7 @@
     "min_domain_coverage": 50
   },
   "compromised_versions": {
-    "updated": "2026-10-26",
+    "updated": "2026-12-16",
     "advisories": [
       {"version": "1.82.7", "reason": "Malicious PyPI release (March 24, 2026), published with credentials stolen through a compromised Trivy dependency in CI; harvests credentials when litellm.proxy is imported",
        "source": "https://github.com/advisories/GHSA-5mg7-485q-xm76"},
@@ -217,7 +217,7 @@
      "why": "Neither falling behind nor installing on release day.", "recommendation": "Waiting period and approval."},
     {"id": "D10.05", "domain": "D10", "title": "The audit is repeated periodically", "source": "questionnaire", "severity": "low",
      "why": "It only works if it is repeated.", "recommendation": "An agreed frequency and tracking of the score."},
-    {"id": "D10.06", "domain": "D10", "title": "The lessons of the October incident were applied", "source": "questionnaire", "severity": "low",
+    {"id": "D10.06", "domain": "D10", "title": "The lessons of the October 2026 incident were applied", "source": "questionnaire", "severity": "low",
      "why": "Turn the scare into improvements.", "recommendation": "Post-incident review with actions."}
   ]
 }

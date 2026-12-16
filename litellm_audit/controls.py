@@ -16,6 +16,17 @@ from .text import plural
 WILDCARDS = ("all-proxy-models", "all-team-models", "*")
 LOCAL_PROVIDERS = ("ollama", "ollama_chat", "lm_studio", "llamafile", "hosted_vllm", "vllm")
 INTERNAL_SUFFIXES = (".local", ".internal", ".svc", ".cluster.local", ".lan")
+# LiteLLM logging integrations that send every request to a platform outside the proxy. Other callbacks
+# (prometheus, budget or rate-limit hooks, custom handlers written as «module.instance») do not prove it.
+LOG_CALLBACKS = frozenset((
+    "langfuse", "langfuse_otel", "langfuse_v2", "langfuse_v3", "langsmith", "datadog", "datadog_llm_observability",
+    "s3", "s3_v2", "gcs", "gcs_bucket", "gcs_pubsub", "azure_storage", "otel", "opentelemetry", "arize",
+    "arize_phoenix", "braintrust", "lunary", "helicone", "logfire", "athina", "mlflow", "wandb", "weave", "opik",
+    "galileo", "literalai", "humanloop", "dynamodb", "sqs", "generic_api", "supabase", "greenscale", "deepeval",
+    "loki", "clickhouse", "splunk", "sentry", "new_relic", "posthog", "promptlayer", "traceloop", "agentops",
+    "kafka", "kinesis"))
+ADMIN_ROUTE_PREFIXES = ("/key/", "/user/", "/team/", "/model/new", "/model/delete", "/model/update", "/config/",
+                        "/global/", "/guardrails/", "/credentials/")
 CONTROLS = {}
 
 
@@ -72,8 +83,9 @@ def internal_host(host, cfg=None):
     if not host:
         return False
     host = host.lower()
-    suffixes = INTERNAL_SUFFIXES + tuple("." + d.lstrip(".").lower() for d in cfg.get("internal_domains") or [])
-    if host == "localhost" or host.endswith(suffixes):
+    domains = tuple(d.strip().lstrip(".").lower() for d in (cfg.get("internal_domains") or []) if d and d.strip().lstrip("."))
+    suffixes = INTERNAL_SUFFIXES + tuple("." + d for d in domains)
+    if host == "localhost" or host in domains or host.endswith(suffixes):
         return True
     try:
         ip = ipaddress.ip_address(host)
@@ -177,8 +189,7 @@ def classify(m, cfg):
         m["is_local"] = str(m.get("underlying") or "").split("/")[0].lower() in LOCAL_PROVIDERS
     words = tokens(m)
     m["experimental"] = flagged(m, "experimental") or bool(words & set(cfg.get("experimental_words") or []))
-    # sin_guardrails: field name already used in model_info by deployments audited before the translation.
-    m["unguarded"] = (flagged(m, "unguarded", "sin_guardrails", "uncensored")
+    m["unguarded"] = (flagged(m, "unguarded", "uncensored")
                       or bool(words & set(cfg.get("unguarded_words") or [])))
     m["context"] = m.get("max_input_tokens")
     return m
@@ -257,6 +268,8 @@ class Context:
         k_wild = (not kmods) or any(w in kmods for w in WILDCARDS)
         team = self.teams_by_id.get(k.get("team_id")) if k.get("team_id") else None
         if team is not None:
+            if team.get("blocked"):
+                return None
             if not k_wild:
                 # The key asks for it explicitly; the team must allow it.
                 if model_name not in self.expand(kmods):
@@ -279,6 +292,8 @@ class Context:
         k_wild = (not kmods) or any(w in kmods for w in WILDCARDS)
         team = self.teams_by_id.get(k.get("team_id")) if k.get("team_id") else None
         if team is not None:
+            if team.get("blocked"):
+                return False
             return k_wild and self.team_unrestricted(team)
         return k_wild and self._user_models(k) is None
 
@@ -292,7 +307,7 @@ class Context:
 
     def teams_with_access(self, model_name):
         return [t for t in self.teams or []
-                if self.team_unrestricted(t) or model_name in self.expand(t.get("models"))]
+                if not t.get("blocked") and (self.team_unrestricted(t) or model_name in self.expand(t.get("models")))]
 
     def compromised_advisories(self):
         block = self.catalog.get("compromised_versions") or {}
@@ -641,6 +656,40 @@ def _from_team(ctx, k, field):
     return bool(t and t.get(field) not in (None, ""))
 
 
+def _needs_teams_for_keys(ctx):
+    if ctx.teams is None and any(k.get("team_id") for k in ctx.active):
+        return requires(ctx, "teams")
+    return None
+
+
+def _needs_users_for_access(ctx):
+    if ctx.user_models_limit_keys and ctx.users is None:
+        for k in ctx.active:
+            kmods = k.get("models") or []
+            k_wild = (not kmods) or any(w in kmods for w in WILDCARDS)
+            if not k.get("team_id") and k.get("user_id") and k_wild:
+                return requires(ctx, "users")
+    return None
+
+
+def _team_allowed(ctx, team_id, allowed):
+    if not team_id:
+        return False
+    if team_id in allowed:
+        return True
+    team = ctx.teams_by_id.get(team_id)
+    return bool(team and team.get("team_alias") in allowed)
+
+
+def _user_allowed(ctx, user_id, allowed):
+    if not user_id:
+        return False
+    if user_id in allowed:
+        return True
+    user = ctx.users_by_id.get(user_id)
+    return bool(user and user.get("user_email") in allowed)
+
+
 @control("D3.01")
 def expiry(ctx):
     nv = requires(ctx, "keys")
@@ -653,7 +702,7 @@ def expiry(ctx):
 
 @control("D3.02")
 def budget(ctx):
-    nv = requires(ctx, "keys")
+    nv = requires(ctx, "keys") or _needs_teams_for_keys(ctx)
     if nv:
         return nv
     # max_budget = 0 is a valid budget in LiteLLM: it blocks all spend.
@@ -664,7 +713,7 @@ def budget(ctx):
 
 @control("D3.03")
 def tpm(ctx):
-    nv = requires(ctx, "keys")
+    nv = requires(ctx, "keys") or _needs_teams_for_keys(ctx)
     if nv:
         return nv
     subset = [k for k in ctx.active if k.get("tpm_limit") in (None, "") and not _from_team(ctx, k, "tpm_limit")]
@@ -674,7 +723,7 @@ def tpm(ctx):
 
 @control("D3.04")
 def parallel(ctx):
-    nv = requires(ctx, "keys")
+    nv = requires(ctx, "keys") or _needs_teams_for_keys(ctx)
     if nv:
         return nv
     subset = [k for k in ctx.active if k.get("max_parallel_requests") in (None, "")
@@ -685,7 +734,7 @@ def parallel(ctx):
 
 @control("D3.05")
 def wildcard_access(ctx):
-    nv = requires(ctx, "keys", "teams")
+    nv = requires(ctx, "keys", "teams") or _needs_users_for_access(ctx)
     if nv:
         return nv
     subset = [k for k in ctx.active if ctx.full_access(k)]
@@ -717,6 +766,8 @@ def unused(ctx):
     nv = requires(ctx, "keys")
     if nv:
         return nv
+    if ctx.active and not any(parse_date(k.get("last_active")) or parse_date(k.get("created_at")) for k in ctx.active):
+        return not_verified("The API returns neither the last-use date nor the creation date of the keys.")
     days = ctx.cfg.get("unused_days", 90)
     subset, unknown = [], []
     for k in ctx.active:
@@ -765,6 +816,11 @@ def expired_keys(ctx):
     return passed("No expired keys are stored.")
 
 
+def _is_admin_route(route):
+    r = str(route or "").lower()
+    return "management" in r or "admin" in r or r.startswith(ADMIN_ROUTE_PREFIXES)
+
+
 @control("D3.11")
 def admin_keys(ctx):
     nv = requires(ctx, "keys", "users")
@@ -772,7 +828,9 @@ def admin_keys(ctx):
         return nv
     admin = [k for k in ctx.active if k.get("user_id") in ctx.admins]
     routes = [k for k in ctx.active if k.get("user_id") not in ctx.admins and any(
-        ("management" in str(r) or "admin" in str(r)) for r in k.get("allowed_routes") or [])]
+        _is_admin_route(r) for r in k.get("allowed_routes") or [])]
+    if not ctx.admins and not routes:
+        return not_verified("/user/list shows no proxy_admin: administrator keys cannot be identified.")
     per_admin = {}
     for k in admin:
         per_admin.setdefault(k.get("user_id"), []).append(k)
@@ -956,7 +1014,7 @@ def plain_http_backends(ctx):
     subset = []
     for m in ctx.models:
         base = str(m.get("api_base") or "")
-        if base.startswith("http://") and not internal_host(urllib.parse.urlparse(base).hostname, ctx.cfg):
+        if base.lower().startswith("http://") and not internal_host(urllib.parse.urlparse(base).hostname, ctx.cfg):
             subset.append("%s → %s" % (m["model_name"], base))
     if subset:
         return failed("External backends reached over plain HTTP.", sample(subset))
@@ -1012,11 +1070,10 @@ def real_type(m):
 
 
 def alias_type(name):
-    # Aliases may be in English or Spanish.
     n = str(name or "").lower()
     if "stt" in n or "transcri" in n or "speech-to-text" in n:
         return "stt"
-    if "tts" in n or "text-to-speech" in n or "sintesis" in n or "síntesis" in n:
+    if "tts" in n or "text-to-speech" in n or "synthesis" in n:
         return "tts"
     if "embed" in n:
         return "embedding"
@@ -1069,7 +1126,7 @@ def experimental_prefix(ctx):
 
 @control("D5.10")
 def experimental_access(ctx):
-    nv = requires(ctx, "models", "keys", "teams")
+    nv = requires(ctx, "models", "keys", "teams") or _needs_users_for_access(ctx)
     if nv:
         return nv
     found = experimental_models(ctx, include_unguarded=False)
@@ -1081,7 +1138,7 @@ def experimental_access(ctx):
         exp = ctx.exposure(m["model_name"])
         bad = list(exp["wildcard"])
         if allowed:
-            bad += [k for k in exp["explicit"] if k.get("team_id") not in allowed]
+            bad += [k for k in exp["explicit"] if not _team_allowed(ctx, k.get("team_id"), allowed)]
         if bad:
             subset.append("%s: %s with unauthorized or wildcard access (%s)" % (
                 m["model_name"], plural(len(bad), "key", "keys"), ", ".join(key_label(k) for k in bad[:3])))
@@ -1092,7 +1149,7 @@ def experimental_access(ctx):
 
 @control("D5.11")
 def unguarded_access(ctx):
-    nv = requires(ctx, "models", "keys", "teams")
+    nv = requires(ctx, "models", "keys", "teams") or _needs_users_for_access(ctx)
     if nv:
         return nv
     found = _unguarded(ctx)
@@ -1108,7 +1165,7 @@ def unguarded_access(ctx):
             reasons = []
             if not k.get("user_id"):
                 reasons.append("no named user")
-            elif allowed and k["user_id"] not in allowed:
+            elif allowed and not _user_allowed(ctx, k["user_id"], allowed):
                 reasons.append("user not authorized")
             expires = parse_date(k.get("expires"))
             if not expires:
@@ -1124,7 +1181,7 @@ def unguarded_access(ctx):
 
 @control("D5.12")
 def long_context(ctx):
-    nv = requires(ctx, "models", "keys", "teams")
+    nv = requires(ctx, "models", "keys", "teams") or _needs_users_for_access(ctx)
     if nv:
         return nv
     if not any(m.get("context") for m in ctx.models):
@@ -1140,7 +1197,7 @@ def long_context(ctx):
         exp = ctx.exposure(m["model_name"])
         general = list(exp["wildcard"])
         if allowed:
-            general += [k for k in exp["explicit"] if k.get("team_id") not in allowed]
+            general += [k for k in exp["explicit"] if not _team_allowed(ctx, k.get("team_id"), allowed)]
         if general:
             subset.append("%s (%s tokens): %s" % (m["model_name"], "{:,}".format(m["context"]),
                                                   plural(len(general), "general-access key", "general-access keys")))
@@ -1240,10 +1297,22 @@ def external_logging(ctx):
     cb = ctx.ev.get("callbacks")
     if cb is None:
         return not_verified("/get/config/callbacks not available (%s)." % ctx.ev["errors"].get("callbacks", ""))
-    if cb["callbacks"]:
-        return passed("Callbacks configured: %s. The API only shows that they exist, not that the destination "
-                      "receives the logs." % ", ".join(map(str, cb["callbacks"])))
-    return failed("There is no external log destination.")
+    names = [str(c) for c in cb["callbacks"]]
+    if not names:
+        return failed("There is no external log destination.")
+    known = LOG_CALLBACKS | {n.strip().lower() for n in (ctx.cfg.get("log_callbacks") or []) if n.strip()}
+    shipping = [n for n in names if n.strip().lower() in known]
+    if shipping:
+        return passed("Log destinations configured: %s. The API only shows that they exist, not that the destination "
+                      "receives the logs." % ", ".join(shipping))
+    custom = [n for n in names if "." in n]
+    if custom:
+        return not_verified("Callbacks configured, but none is a known log destination: %s. A custom handler may or "
+                            "may not ship logs; if it does, add its name to «log_callbacks» in the configuration."
+                            % ", ".join(names))
+    return failed("Callbacks configured, but none is a recognized external log destination: %s. If one ships logs "
+                  "externally, add its name to «log_callbacks» in the configuration." % ", ".join(names),
+                  evidence=names)
 
 
 @control("D7.02")

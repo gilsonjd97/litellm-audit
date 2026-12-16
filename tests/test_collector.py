@@ -589,5 +589,29 @@ class VersionReading(unittest.TestCase):
             self.assertEqual(got["value"], expected, value)
 
 
+class SanitizationDetails(unittest.TestCase):
+    def test_redirect_location_strips_query_and_credentials(self):
+        with Simulator(anonymous={"/ui/": Raw(302, "", "text/html",
+                                              {"Location": "https://user:secret@sso.example.com/login?code=abc123"})}) as sim:
+            ev = collect(client(sim))
+        self.assertEqual(ev["ui"]["location"], "https://sso.example.com/login")
+        self.assertNotIn("secret", repr(ev))
+        self.assertNotIn("abc123", repr(ev))
+
+    def test_callbacks_handle_callback_name_and_missing_names(self):
+        data = dict(NORMAL, **{"/get/config/callbacks": {
+            "callbacks": [{"callback_name": "loki"}, {}, None, "langfuse"], "alerts": []}})
+        with Simulator(data) as sim:
+            ev = collect(client(sim))
+        self.assertEqual(ev["callbacks"]["callbacks"], ["loki", "langfuse"])
+
+    def test_clean_model_excludes_free_text_description(self):
+        cleaned = collector._clean_model({
+            "model_name": "m1", "litellm_params": {"model": "openai/gpt-4o"},
+            "model_info": {"unguarded": True, "description": "internal note", "restricted": True},
+        })
+        self.assertEqual(cleaned["model_info_flags"], {"unguarded": True})
+
+
 if __name__ == "__main__":
     unittest.main()

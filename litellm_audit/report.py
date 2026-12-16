@@ -419,7 +419,7 @@ def render(catalog, results, sc, ctx, cfg, ev, comparison=None, notices=None):
             "<span class='ds' style='color:%s'>%s</span></div>"
             "<div class='bar'><span style='width:%s%%;background:%s'></span></div>"
             "<div class='dm'>%s · %s</div></a>" % (
-                d["id"], e(d["id"]), e(d["name"]), color(n), "—" if n is None else n, n or 0, color(n),
+                e(d["id"]), e(d["id"]), e(d["name"]), color(n), "—" if n is None else n, n or 0, color(n),
                 e(coverage), plural(dd["failures"], "failure", "failures")))
 
         mine = [r for r in results if r["domain"] == d["id"]]
@@ -568,15 +568,21 @@ def render(catalog, results, sc, ctx, cfg, ev, comparison=None, notices=None):
     blocks.append(("enterprise", "Enterprise features that do not apply",
                    "<div class='card'><ul class='plain'>%s</ul></div>" % enterprise))
     blocks.append(("inventory", "Inventory", "<div class='card inv'>%s</div>" % inventory_html))
+    sc_rules = catalog.get("scoring") or {}
     blocks.append(("about", "How to read this report", (
         "<div class='card'><div class='legend'>"
         "<div><h3>Score</h3><p>A domain scores 100 minus the points of its failures, capped per severity. The "
-        "total is the weighted mean of the domains with something verified. A critical failure caps it at 49; "
-        "coverage below 50 %% caps it at 74; coverage below 25 %% gives no grade at all.</p>"
+        "total is the weighted mean of the domains with something verified. A critical failure caps it at %d; "
+        "coverage below %d %% caps it at %d; coverage below %d %% gives no grade at all.</p>"
         "<h3 style='margin-top:14px'>Coverage</h3><p>The share of applicable controls the API could actually "
         "verify. A high score over low coverage is not a good result: it means little was checked.</p></div>"
         "<div><h3>States</h3><ul class='plain'>%s</ul></div>"
-        "<div><h3>This run</h3>%s</div></div></div>") % (_state_legend(), technical_html)))
+        "<div><h3>This run</h3>%s</div></div></div>") % (
+            round(sc_rules.get("max_score_with_critical", 49)),
+            round(sc_rules.get("min_coverage_above_c", 50)),
+            round(sc_rules.get("max_score_low_coverage", 74)),
+            round(sc_rules.get("min_coverage_for_grade", 25)),
+            _state_legend(), technical_html)))
 
     nav, sections = ["<a href='#summary'><span class='n' aria-hidden='true'>·</span><span>Summary</span></a>"], []
     for i, (anchor, title, body) in enumerate(blocks, 1):

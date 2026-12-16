@@ -252,6 +252,9 @@ def main(argv=None):
     target = urllib.parse.urlsplit(a.url)
     if target.scheme not in ("http", "https") or not target.hostname:
         ap.error("--url must be an http:// or https:// URL (got %r)." % a.url)
+    if target.username or target.password or target.query or target.fragment:
+        ap.error("--url must not contain credentials, query parameters or a fragment (got %r)."
+                 % collector.sanitize_url(a.url)[0])
     if target.scheme == "http" and not internal_host(target.hostname, cfg) and not a.allow_http:
         ap.error("Refusing to send the administrator key over plain HTTP to %s, which is not an internal host. Use "
                  "HTTPS, or --allow-http if you accept the risk." % target.hostname)

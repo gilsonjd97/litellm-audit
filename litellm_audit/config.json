@@ -16,13 +16,16 @@
   "internal_domains": [],
   "bare_hostnames_are_internal": true,
 
-  "_optional": "Lists the API cannot know. Empty = the related control is not verified or only checks wildcards. approved_models takes exact names or shell wildcards (qwen3-*) and is matched against the alias and the underlying model.",
+  "_optional": "Lists the API cannot know. Empty = the related control is not verified or only checks wildcards. approved_models takes exact names or shell wildcards (qwen3-*) and is matched against the alias and the underlying model. experimental_teams and long_context_teams accept team IDs or aliases; unguarded_users accepts user IDs or e-mail addresses.",
   "approved_models": [],
   "experimental_teams": [],
   "unguarded_users": [],
   "long_context_teams": [],
 
-  "_user_models": "true = a personal key without a model list is limited to its user's models (confirmed against a real LiteLLM on 2026-10-23). false = it is treated as wildcard access.",
+  "_log_callbacks": "Callback names, besides LiteLLM's logging integrations (langfuse, datadog, s3, otel...), that ship logs to an external platform at this installation, for example a custom handler such as «my_logger.proxy_handler_instance». Without it, a custom handler leaves D7.01 not verified.",
+  "log_callbacks": [],
+
+  "_user_models": "true = a personal key without a model list is limited to its user's models. false = it is treated as wildcard access.",
   "user_models_limit_keys": true,
 
   "max_admins": 3,

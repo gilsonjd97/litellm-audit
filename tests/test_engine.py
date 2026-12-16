@@ -97,6 +97,12 @@ class CatalogValidation(unittest.TestCase):
         cat["controls"] = [c for c in cat["controls"] if c["id"] != "D9.06"]
         self.assertTrue(any("D9.06" in w for w in engine.validate_catalog(cat)))
 
+    def test_malformed_top_level_types_raise_invalid_input(self):
+        cat = catalog()
+        cat.update(scoring=[], domains="bad", controls="bad")
+        with self.assertRaises(engine.InvalidInput):
+            engine.validate_catalog(cat)
+
 
 class ConfigValidation(unittest.TestCase):
     def test_shipped_config_is_valid(self):
@@ -107,6 +113,19 @@ class ConfigValidation(unittest.TestCase):
             engine.validate_config({"edition": "premium", "team_name_pattern": "(", "unused_days": "90",
                                     "origin": "home", "approved_models": "gpt-4o", "user_models_limit_keys": "yes"})
         self.assertEqual(len(cm.exception.problems), 6)
+
+    def test_log_callbacks_must_be_a_list_of_names(self):
+        with self.assertRaises(engine.InvalidInput):
+            engine.validate_config(config(log_callbacks="my_logger.proxy_handler_instance"))
+
+    def test_non_string_team_name_pattern_raises_invalid_input(self):
+        with self.assertRaises(engine.InvalidInput):
+            engine.validate_config(config(team_name_pattern=123))
+
+    def test_unknown_config_key_produces_notice(self):
+        notices = engine.config_notices(CATALOG, config(log_callback=["loki"]), dt.date.fromisoformat(
+            CATALOG["compromised_versions"]["updated"]))
+        self.assertTrue(any("log_callback" in n for n in notices), notices)
 
 
 class Scoring(unittest.TestCase):
@@ -146,6 +165,15 @@ class Scoring(unittest.TestCase):
         ev["anonymous"]["/key/list"] = probe(200, True)
         _, sc = evaluate(ev)
         self.assertEqual((sc["score"], sc["cap"]["kind"]), (49, "critical"))
+
+    def test_cap_is_not_reported_when_mean_is_already_lower(self):
+        cat = catalog()
+        cat["scoring"]["max_score_with_critical"] = 99
+        ev = evidence()
+        ev["anonymous"]["/key/list"] = probe(200, True)
+        _, sc = evaluate(ev, catalog=cat)
+        self.assertLess(sc["score"], 99)
+        self.assertIsNone(sc["cap"])
 
     def test_points_come_from_the_catalog(self):
         ev = evidence()
